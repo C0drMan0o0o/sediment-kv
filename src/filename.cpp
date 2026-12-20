@@ -10,6 +10,7 @@ namespace {
 
 constexpr std::string_view kWalSuffix = ".wal";
 constexpr std::string_view kTableSuffix = ".sst";
+constexpr std::string_view kTempSuffix = ".tmp";
 
 std::string NumberedFileName(const std::string& dbname, uint64_t number,
                              std::string_view suffix) {
@@ -33,6 +34,10 @@ std::string TableFileName(const std::string& dbname, uint64_t number) {
   return NumberedFileName(dbname, number, kTableSuffix);
 }
 
+std::string TempFileName(const std::string& dbname, uint64_t number) {
+  return NumberedFileName(dbname, number, kTempSuffix);
+}
+
 std::string LockFileName(const std::string& dbname) {
   return dbname + "/LOCK";
 }
@@ -45,6 +50,9 @@ bool ParseFileName(std::string_view name, uint64_t* number, FileType* type) {
   } else if (name.ends_with(kTableSuffix)) {
     parsed_type = FileType::kTable;
     name.remove_suffix(kTableSuffix.size());
+  } else if (name.ends_with(kTempSuffix)) {
+    parsed_type = FileType::kTemp;
+    name.remove_suffix(kTempSuffix.size());
   } else {
     return false;
   }

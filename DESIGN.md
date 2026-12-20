@@ -11,6 +11,7 @@ Decisions are recorded here as they are made, with the alternatives that were re
 | Memtable structure | Skiplist over an arena | Red-black tree, `std::map` | See [Memtable](#memtable) |
 | Key versions | Internal key = user key + (sequence, type) tag | Overwrite in place | See [Key encoding](#key-encoding) |
 | Directory lock | `flock(2)` on a `LOCK` file | `fcntl(F_SETLK)` record locks | See [Database directory](#database-directory) |
+| Memtable flush | In the write that fills the memtable | A background thread with an immutable memtable | See [Flush](#flush) |
 
 ## Byte views
 
@@ -64,7 +65,7 @@ Rejected: overwriting in place. It cannot represent deletes across files, and it
 
 ## Memtable
 
-The memtable is the in-memory write buffer. Writes go to the WAL first, then into the memtable; when it reaches `memtable_bytes` it becomes immutable and is flushed to an SSTable.
+The memtable is the in-memory write buffer. Writes go to the WAL first, then into the memtable; when it reaches `memtable_bytes` it is flushed to an SSTable and replaced by an empty one (see [Flush](#flush)).
 
 **Structure: skiplist over an arena.**
 
@@ -97,7 +98,7 @@ varint32 internal_key_len | internal key | varint32 value_len | value
 
 The fallback uses a denylist of real failures rather than an allowlist of "unsupported" codes. A rejected `F_FULLFSYNC` does not always report the same code (`/dev/null` gives `ENODEV`, not `ENOTSUP`), and an unrecognised code on an allowlist would make `Sync()` fail on a file system where `fsync` works. LevelDB and SQLite fall back on any failure; the denylist keeps that tolerance but stops masking errors that mean lost data. On Linux, `fsync(2)` already waits for the device to report the data durable, so it is used directly.
 
-**Directory entries.** `Sync()` makes a file's contents durable but not its name: the entry in the parent directory is separate metadata, and a crash can lose it, leaving a synced file that no longer exists. `SyncDir(path)` opens the directory and syncs it with the same `F_FULLFSYNC`/`fsync` logic as files. Anything that creates or renames a file and then relies on it surviving a crash must call it. `WriteMemTableToTable` does so after closing the new table, and `DB::Open` after creating the database directory and its WAL (see [Database directory](#database-directory)). The manifest and the `CURRENT` file's atomic rename will need the same.
+**Directory entries.** `Sync()` makes a file's contents durable but not its name: the entry in the parent directory is separate metadata, and a crash can lose it, leaving a synced file that no longer exists. `SyncDir(path)` opens the directory and syncs it with the same `F_FULLFSYNC`/`fsync` logic as files. Anything that creates or renames a file and then relies on it surviving a crash must call it. `WriteMemTableToTable` does so after closing the new table, `DB::Open` after creating the database directory and its WAL (see [Database directory](#database-directory)), and a flush after starting a new WAL and after renaming its table into place (see [Flush](#flush)). The manifest and the `CURRENT` file's atomic rename will need the same.
 
 ## Write-ahead log
 
@@ -197,11 +198,13 @@ A database is one directory. `DB::Open(options, path, &db)` creates it if it is 
 ```
 db/
 ├── LOCK          # held for as long as a DB has the directory open
-├── 000001.wal    # write-ahead log
-└── 000002.sst    # table
+├── 000002.wal    # older write-ahead log, deleted once 000005.sst is in place
+├── 000003.sst    # table
+├── 000004.wal    # current write-ahead log
+└── 000005.tmp    # table being flushed, renamed to 000005.sst once complete
 ```
 
-**File names.** Logs and tables are named by a number, zero-padded to six digits, and an extension for the type (`sediment/filename.h`). Numbers past 999999 simply get more digits, so a plain listing sorts in creation order only up to there; code compares parsed numbers, not names. Logs and tables share one counter, so a number names exactly one file. Until the manifest records the next number, `DB::Open` takes one past the highest number it finds in the directory. The new log therefore never truncates an existing file, which `NewWritableFile` would otherwise do. Files it does not recognise are left alone. If the highest number is already the largest a `uint64_t` holds, `DB::Open` fails with `Corruption` rather than wrap to 0.
+**File names.** Logs, tables and temporary files are named by a number, zero-padded to six digits, and an extension for the type (`sediment/filename.h`). Numbers past 999999 simply get more digits, so a plain listing sorts in creation order only up to there; code compares parsed numbers, not names. They share one counter, so a number names exactly one file. Until the manifest records the next number, `DB::Open` takes one past the highest number it finds in the directory. The new log therefore never truncates an existing file, which `NewWritableFile` would otherwise do. Files it does not recognise are left alone. If the highest number is already the largest a `uint64_t` holds, `DB::Open` fails with `Corruption` rather than wrap to 0.
 
 **Locking.** `DB::Open` takes an exclusive, non-blocking `flock(2)` on `LOCK` and holds it until the `DB` is destroyed; a second `DB::Open` on the same directory fails with `IOError` and creates nothing. The lock lives on the open file description, so it conflicts with every other open of the file, whether from another process or from the same one, and the kernel drops it when the process dies, so a crash never leaves a stale lock behind. LevelDB uses `fcntl(F_SETLK)` record locks instead. Those belong to the process, so a second open in the same process succeeds, and closing any descriptor for the file releases them. LevelDB keeps a table of the files it has locked to cover the first gap. With `flock` neither problem arises and no table is needed. The cost is that `flock` is unreliable on some network file systems, which Sediment does not support. The descriptor is opened with `O_CLOEXEC` so a program started by `exec` does not inherit the lock; a child created by `fork` alone shares it until the child closes it.
 
@@ -209,9 +212,28 @@ db/
 
 **Replay on open.** `DB::Open` replays every WAL in the directory into a fresh memtable, in file-number order, before it creates the new log. Logs are numbered in creation order and each holds a run of sequence numbers higher than every earlier log's, so replaying them in order rebuilds the memtable exactly, and the next write continues one past the highest sequence found. A torn tail on any log is dropped, as in [Recovery](#recovery); any other damage fails the open with `Corruption` rather than silently losing the writes after it, and no new log is created. Replayed logs are kept: until the memtable is flushed to a table they are its only durable copy, so each reopen replays them all again.
 
-**Write path.** `Put` and `Delete` are one `Write(type, key, value)`: check the key and value sizes, take the next sequence number, append the entry to the WAL, then add it to the memtable. The log comes first so the memtable never holds a write the log could lose. If the append or its sync fails, the memtable is left alone, the sequence number is not used, and the WAL writer's sticky error makes every later write fail too (see [Write-ahead log](#write-ahead-log)). The entry may still have reached the log, though, so a write that returned an error can reappear after a reopen: an error means the outcome is unknown, not that the write did not happen. `Get` currently reads only the memtable at the latest sequence number; a tombstone and a missing key both give `NotFound`.
+**Tables on open.** Until the manifest exists, the directory listing is the only record of which tables exist. `DB::Open` deletes any `.tmp` file, which is a flush that did not finish (see [Flush](#flush)), and reads every `.sst` file in full. It needs each table's highest sequence number: a flush deletes the logs it replaces, so the newest sequence number may survive only in a table. That happens if the process dies after a flush but before the write that triggered it reaches the new log. Starting again from the logs alone would then reuse sequence numbers already in a table, giving a new write the same internal key as an older one. Reading every table also checks every block's CRC, so a damaged table fails the open with `Corruption`. This costs a full read of the database on each open; the manifest will record the last sequence number and replace the scan.
 
-**Durability contract.** With `Options::sync_writes` off, a write is in the operating system's page cache when `Put` or `Delete` returns. It survives the process crashing (`kill -9`, a failed assertion) but may be lost if the machine loses power or the kernel crashes. The kernel may also write unsynced pages back out of order, so after power loss the log can hold a hole followed by intact records; replay reports that as `Corruption` rather than guess which writes survived. With `sync_writes` on, the log is synced (`F_FULLFSYNC` on macOS) before the call returns, so an acknowledged write also survives power loss. The cost is one sync per write. The new log's directory entry is synced by `DB::Open` before any write is accepted, so the contract does not depend on a later directory sync.
+**Write path.** `Put` and `Delete` are one `Write(type, key, value)`: check the key and value sizes, take the next sequence number, append the entry to the WAL, then add it to the memtable. The log comes first so the memtable never holds a write the log could lose. If the append or its sync fails, the memtable is left alone, the sequence number is not used, and every later write fails with the same error (see [Write-ahead log](#write-ahead-log)). The `DB` keeps that error itself, so a flush cannot start a fresh log behind a damaged one. The entry may still have reached the log, though, so a write that returned an error can reappear after a reopen: an error means the outcome is unknown, not that the write did not happen. `Get` currently reads only the memtable at the latest sequence number; a tombstone and a missing key both give `NotFound`. Tables are not read yet, so a key whose newest write has been flushed also gives `NotFound` until the read path covers them.
+
+## Flush
+
+Before a write is logged, `DB::Write` checks the memtable. If it holds at least `Options::memtable_bytes` (4 MiB by default) of arena memory and at least one entry, it is flushed first:
+
+1. Start a new WAL and sync the directory, so its name is durable before any write to it is acknowledged. Close the old WAL.
+2. Write the memtable to a level-0 table under a temporary name (`000046.tmp`), sync it, rename it to `000046.sst` and sync the directory.
+3. Replace the memtable with an empty one.
+4. Delete every older WAL, including any replayed by `DB::Open`: the table now holds all of their writes.
+
+The order is what makes a crash safe at any point. A WAL is deleted only after the table holding its writes is durable, so the writes always have at least one durable copy. A crash before the rename leaves a `.tmp` file, which `DB::Open` deletes because its writes are still in the logs; a `.sst` file is therefore always complete. A crash after the rename but before every deletion is durable leaves a WAL whose writes are also in a table. Replaying it puts them back in the memtable under the same internal keys, which is harmless: both copies hold the same value, and compaction will drop the duplicate.
+
+**Why the temporary name.** Without a manifest, `DB::Open` cannot tell a table cut short by a crash from one damaged later. Writing under another name and renaming once synced keeps the two apart: a partial table is only ever a `.tmp` file, and a damaged `.sst` is always reported as `Corruption`. The manifest will make the rename unnecessary, since a table it does not list can be deleted, but it costs only one directory sync per flush.
+
+**In the write, not in the background.** The flush runs inside the write that finds the memtable full, so that write waits for a full table to be written and synced. No other write can reach the memtable meanwhile, so it needs no separate immutable memtable. LevelDB instead hands the full memtable to a background thread as an immutable memtable and carries on with a fresh one, which needs locking between the writer, the flush and readers. That fits the concurrency work planned after v1; until then, the simpler design keeps a flush and the writes around it in a fixed order.
+
+**Failures.** If any step fails, the flush stops and the error becomes sticky: every later write returns it. If the table was not written, the memtable and the older WALs are kept, so `Get` still sees every acknowledged write and a reopen recovers them. If only deleting an old WAL failed, the writes are already in the durable table and the memtable has been replaced, so until tables are read `Get` no longer sees them; a reopen replays whatever logs remain alongside the table, as after a crash. A `.tmp` file left behind is deleted by the next open. Like a failed log write, a failed flush leaves the `DB` read-only until it is reopened.
+
+**Durability contract.** With `Options::sync_writes` off, a write is in the operating system's page cache when `Put` or `Delete` returns. It survives the process crashing (`kill -9`, a failed assertion) but may be lost if the machine loses power or the kernel crashes. The kernel may also write unsynced pages back out of order, so after power loss the log can hold a hole followed by intact records; replay reports that as `Corruption` rather than guess which writes survived. With `sync_writes` on, the log is synced (`F_FULLFSYNC` on macOS) before the call returns, so an acknowledged write also survives power loss. The cost is one sync per write. The new log's directory entry is synced before any write to it is accepted, by `DB::Open` or by the flush that started it, so the contract does not depend on a later directory sync.
 
 ## Resources
 

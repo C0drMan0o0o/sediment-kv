@@ -82,6 +82,16 @@ Status CreateDirIfMissing(const std::string& path);
 // particular order, without "." and "..".
 Status GetChildren(const std::string& path, std::vector<std::string>* names);
 
+// Delete the file `path`.
+Status RemoveFile(const std::string& path);
+
+// Rename `from` to `to`, atomically replacing any file already at `to`. Like
+// creating a file, the rename is durable only once the directory is synced.
+Status RenameFile(const std::string& from, const std::string& to);
+
+// Set `*size` to the length of the file `path` in bytes.
+Status GetFileSize(const std::string& path, uint64_t* size);
+
 // An exclusive lock on a file, released when the object is destroyed.
 class FileLock {
  public:

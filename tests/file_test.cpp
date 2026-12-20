@@ -220,6 +220,46 @@ TEST_F(FileTest, GetChildrenOnMissingDirectoryIsIOError) {
   EXPECT_TRUE(GetChildren(Path("missing"), &names).IsIOError());
 }
 
+TEST_F(FileTest, RemoveFileDeletesIt) {
+  WriteFile("a", "data");
+  ASSERT_TRUE(RemoveFile(Path("a")).ok());
+  EXPECT_FALSE(std::filesystem::exists(Path("a")));
+}
+
+TEST_F(FileTest, RemoveMissingFileIsIOError) {
+  EXPECT_TRUE(RemoveFile(Path("missing")).IsIOError());
+}
+
+TEST_F(FileTest, RenameFileReplacesTheTarget) {
+  WriteFile("from", "new");
+  WriteFile("to", "old contents");
+  ASSERT_TRUE(RenameFile(Path("from"), Path("to")).ok());
+  EXPECT_FALSE(std::filesystem::exists(Path("from")));
+  uint64_t size = 0;
+  ASSERT_TRUE(GetFileSize(Path("to"), &size).ok());
+  EXPECT_EQ(size, 3U);
+}
+
+TEST_F(FileTest, RenameMissingFileIsIOError) {
+  EXPECT_TRUE(RenameFile(Path("missing"), Path("to")).IsIOError());
+}
+
+TEST_F(FileTest, GetFileSizeReportsBytesWritten) {
+  WriteFile("a", "hello");
+  WriteFile("empty", "");
+  uint64_t size = 7;
+  ASSERT_TRUE(GetFileSize(Path("a"), &size).ok());
+  EXPECT_EQ(size, 5U);
+  ASSERT_TRUE(GetFileSize(Path("empty"), &size).ok());
+  EXPECT_EQ(size, 0U);
+}
+
+TEST_F(FileTest, GetFileSizeOfMissingFileIsIOError) {
+  uint64_t size = 7;
+  EXPECT_TRUE(GetFileSize(Path("missing"), &size).IsIOError());
+  EXPECT_EQ(size, 7U);
+}
+
 TEST_F(FileTest, LockFileIsExclusiveUntilReleased) {
   std::unique_ptr<FileLock> first;
   ASSERT_TRUE(LockFile(Path("LOCK"), &first).ok());

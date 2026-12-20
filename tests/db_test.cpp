@@ -11,11 +11,18 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <ostream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "sediment/file.h"
 #include "sediment/filename.h"
+#include "sediment/internal_key.h"
+#include "sediment/memtable.h"
+#include "sediment/table_builder.h"
+#include "sediment/table_reader.h"
 
 namespace sediment {
 namespace {
@@ -42,9 +49,80 @@ class DBTest : public testing::Test {
     return names;
   }
 
+  // Numbers of the files of `type` in the database directory, ascending.
+  std::vector<uint64_t> FileNumbers(FileType type) const {
+    std::vector<uint64_t> numbers;
+    for (const std::string& name : Children()) {
+      uint64_t number = 0;
+      FileType parsed{};
+      if (ParseFileName(name, &number, &parsed) && parsed == type) {
+        numbers.push_back(number);
+      }
+    }
+    std::ranges::sort(numbers);
+    return numbers;
+  }
+
   std::filesystem::path root_;
   std::string path_;
 };
+
+// One decoded entry of a flushed table.
+struct TableEntry {
+  std::string user_key;
+  SequenceNumber sequence = 0;
+  ValueType type = ValueType::kValue;
+  std::string value;
+
+  friend bool operator==(const TableEntry&, const TableEntry&) = default;
+  friend void PrintTo(const TableEntry& e, std::ostream* os) {
+    *os << "{" << e.user_key << " @" << e.sequence
+        << (e.type == ValueType::kValue ? " put " : " del ") << e.value << "}";
+  }
+};
+
+// Every entry of the table at `path`, in order. Records a test failure and
+// returns what was read so far if the table cannot be read.
+std::vector<TableEntry> ReadTable(const std::string& path) {
+  std::vector<TableEntry> entries;
+  uint64_t size = 0;
+  std::unique_ptr<RandomAccessFile> file;
+  std::unique_ptr<Table> table;
+  Status s = GetFileSize(path, &size);
+  if (s.ok()) {
+    s = NewRandomAccessFile(path, &file);
+  }
+  if (s.ok()) {
+    s = Table::Open(std::move(file), size, CompareInternalKeys, &table);
+  }
+  if (!s.ok()) {
+    ADD_FAILURE() << path << ": " << s.ToString();
+    return entries;
+  }
+  Table::Iterator it = table->NewIterator();
+  for (it.SeekToFirst(); it.Valid(); it.Next()) {
+    ParsedInternalKey key;
+    if (!ParseInternalKey(it.key(), &key).ok()) {
+      ADD_FAILURE() << path << ": bad internal key";
+      return entries;
+    }
+    entries.push_back({.user_key = std::string(key.user_key),
+                       .sequence = key.sequence,
+                       .type = key.type,
+                       .value = std::string(it.value())});
+  }
+  EXPECT_TRUE(it.status().ok()) << path << ": " << it.status().ToString();
+  return entries;
+}
+
+// Options whose memtable is flushed once it holds `bytes` of memory. With a
+// limit of 1, every write that finds the memtable non-empty flushes it first,
+// so each table holds exactly the one write before it.
+Options WithMemTableBytes(size_t bytes) {
+  Options options;
+  options.memtable_bytes = bytes;
+  return options;
+}
 
 TEST_F(DBTest, OpenCreatesDirectoryWithLockAndFirstWal) {
   std::unique_ptr<DB> db;
@@ -94,14 +172,19 @@ TEST_F(DBTest, ReopenAfterCloseStartsANewWalAndKeepsTheOldOne) {
 
 TEST_F(DBTest, NewWalIsNumberedPastExistingFiles) {
   std::filesystem::create_directory(path_);
-  std::ofstream(TableFileName(path_, 7)) << "table";
+  const MemTable empty;
+  TableInfo info;
+  ASSERT_TRUE(WriteMemTableToTable(empty, TableBuilderOptions(),
+                                   TableFileName(path_, 7), &info)
+                  .ok());
   std::ofstream(path_ + "/notes.txt") << "ignored";
 
   std::unique_ptr<DB> db;
   ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
   EXPECT_EQ(Children(), (std::vector<std::string>{"000007.sst", "000008.wal",
                                                   "LOCK", "notes.txt"}));
-  EXPECT_EQ(std::filesystem::file_size(TableFileName(path_, 7)), 5U);
+  EXPECT_EQ(std::filesystem::file_size(TableFileName(path_, 7)),
+            info.file_size);
 }
 
 TEST_F(DBTest, OpenFailsRatherThanWrapTheFileNumber) {
@@ -350,6 +433,207 @@ TEST_F(DBTest, CorruptLogFailsOpen) {
   EXPECT_EQ(db, nullptr);
   // The failed open created no new log.
   EXPECT_EQ(Children(), (std::vector<std::string>{"000001.wal", "LOCK"}));
+}
+
+TEST_F(DBTest, FullMemTableIsFlushedToATableAndItsWalDeleted) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("a", "1").ok());
+  // An empty memtable is never flushed, whatever the limit.
+  EXPECT_EQ(Children(), (std::vector<std::string>{"000001.wal", "LOCK"}));
+
+  ASSERT_TRUE(db->Put("b", "2").ok());
+  // The flush started log 2, wrote the memtable to table 3 and deleted log 1,
+  // whose only write is now in the table. "b" went to the new log.
+  EXPECT_EQ(Children(),
+            (std::vector<std::string>{"000002.wal", "000003.sst", "LOCK"}));
+  EXPECT_EQ(ReadTable(TableFileName(path_, 3)),
+            (std::vector<TableEntry>{{"a", 1, ValueType::kValue, "1"}}));
+  EXPECT_EQ(GetOrNotFound(db.get(), "b"), "2");
+}
+
+TEST_F(DBTest, DeletesAreFlushedAsTombstones) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("a", "1").ok());
+  ASSERT_TRUE(db->Delete("a").ok());
+  ASSERT_TRUE(db->Put("z", "2").ok());
+
+  EXPECT_EQ(Children(), (std::vector<std::string>{"000003.sst", "000004.wal",
+                                                  "000005.sst", "LOCK"}));
+  EXPECT_EQ(ReadTable(TableFileName(path_, 3)),
+            (std::vector<TableEntry>{{"a", 1, ValueType::kValue, "1"}}));
+  EXPECT_EQ(ReadTable(TableFileName(path_, 5)),
+            (std::vector<TableEntry>{{"a", 2, ValueType::kDeletion, ""}}));
+}
+
+TEST_F(DBTest, FlushesSplitWritesAcrossTablesInSequenceOrder) {
+  constexpr int kCount = 3000;
+  const std::string value(100, 'v');
+  auto key = [](int i) {
+    std::string k = std::to_string(i);
+    return std::string(5 - k.size(), '0') + k;
+  };
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(size_t{64} << 10U), path_, &db).ok());
+  for (int i = 0; i < kCount; ++i) {
+    ASSERT_TRUE(db->Put(key(i), value + std::to_string(i)).ok());
+  }
+
+  const std::vector<uint64_t> tables = FileNumbers(FileType::kTable);
+  EXPECT_GE(tables.size(), 3U);
+  EXPECT_EQ(FileNumbers(FileType::kWal).size(), 1U);
+  // Keys were written in order, so the tables hold the writes in sequence
+  // order with no gaps or repeats: write i has sequence i + 1.
+  SequenceNumber next = 1;
+  for (const uint64_t number : tables) {
+    const std::vector<TableEntry> entries =
+        ReadTable(TableFileName(path_, number));
+    EXPECT_FALSE(entries.empty()) << number;
+    for (const TableEntry& entry : entries) {
+      const int i = static_cast<int>(next - 1);
+      ASSERT_EQ(entry, (TableEntry{key(i), next, ValueType::kValue,
+                                   value + std::to_string(i)}));
+      ++next;
+    }
+  }
+  // The rest are still in the memtable.
+  ASSERT_LE(next, SequenceNumber{kCount});
+  for (int i = static_cast<int>(next - 1); i < kCount; ++i) {
+    EXPECT_EQ(GetOrNotFound(db.get(), key(i)), value + std::to_string(i));
+  }
+}
+
+TEST_F(DBTest, FirstFlushDeletesEveryReplayedWal) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
+  ASSERT_TRUE(db->Put("x", "1").ok());
+  db.reset();
+  ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
+  db.reset();
+
+  // Logs 1 and 2 are replayed into the memtable, and log 3 is started.
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("y", "2").ok());
+  EXPECT_EQ(Children(),
+            (std::vector<std::string>{"000004.wal", "000005.sst", "LOCK"}));
+  EXPECT_EQ(ReadTable(TableFileName(path_, 5)),
+            (std::vector<TableEntry>{{"x", 1, ValueType::kValue, "1"}}));
+}
+
+TEST_F(DBTest, ReopenContinuesPastSequenceNumbersOnlyInTables) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("a", "1").ok());
+  ASSERT_TRUE(db->Put("b", "2").ok());
+  db.reset();
+  // Empty the log, as if the process had died after the flush but before
+  // "b" reached it. Sequence 1 now survives only in table 3.
+  std::filesystem::resize_file(WalFileName(path_, 2), 0);
+
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("c", "3").ok());
+  ASSERT_TRUE(db->Put("d", "4").ok());
+  // Reusing sequence 1 would give "c" the same internal key as "a"'s version.
+  EXPECT_EQ(ReadTable(TableFileName(path_, 6)),
+            (std::vector<TableEntry>{{"c", 2, ValueType::kValue, "3"}}));
+}
+
+TEST_F(DBTest, WalWhoseWritesAreAlsoInATableReplaysHarmlessly) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("a", "1").ok());
+  db.reset();
+  const std::string saved = (root_ / "saved.wal").string();
+  std::filesystem::copy_file(WalFileName(path_, 1), saved);
+
+  // Replays log 1 and starts log 2. The flush starts log 3, writes table 4
+  // and deletes logs 1 and 2.
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("b", "2").ok());
+  db.reset();
+  // Bring log 1 back, as if a crash had undone its deletion.
+  std::filesystem::copy_file(saved, WalFileName(path_, 1));
+
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  EXPECT_EQ(GetOrNotFound(db.get(), "a"), "1");
+  EXPECT_EQ(GetOrNotFound(db.get(), "b"), "2");
+  // The next flush (log 6, table 7) writes "a" again under the same internal
+  // key and deletes every older log.
+  ASSERT_TRUE(db->Put("c", "3").ok());
+  EXPECT_EQ(Children(), (std::vector<std::string>{"000004.sst", "000006.wal",
+                                                  "000007.sst", "LOCK"}));
+  EXPECT_EQ(ReadTable(TableFileName(path_, 4)),
+            (std::vector<TableEntry>{{"a", 1, ValueType::kValue, "1"}}));
+  EXPECT_EQ(ReadTable(TableFileName(path_, 7)),
+            (std::vector<TableEntry>{{"a", 1, ValueType::kValue, "1"},
+                                     {"b", 2, ValueType::kValue, "2"}}));
+  EXPECT_EQ(GetOrNotFound(db.get(), "c"), "3");
+}
+
+TEST_F(DBTest, OpenRemovesATempFileLeftByAnInterruptedFlush) {
+  std::filesystem::create_directory(path_);
+  std::ofstream(TempFileName(path_, 4)) << "partial table";
+
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
+  EXPECT_EQ(Children(), (std::vector<std::string>{"000005.wal", "LOCK"}));
+}
+
+TEST_F(DBTest, CorruptTableFailsOpen) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("a", "1").ok());
+  ASSERT_TRUE(db->Put("b", "2").ok());
+  db.reset();
+  {
+    std::fstream f(TableFileName(path_, 3),
+                   std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(0);
+    f.put('\xff');
+  }
+
+  const Status s = DB::Open(Options(), path_, &db);
+  EXPECT_TRUE(s.IsCorruption()) << s.ToString();
+  EXPECT_EQ(db, nullptr);
+  EXPECT_EQ(Children(),
+            (std::vector<std::string>{"000002.wal", "000003.sst", "LOCK"}));
+}
+
+TEST_F(DBTest, FailedFlushIsStickyAndKeepsWritesReadable) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  // A directory where the flush writes table 3 makes the flush fail after it
+  // has started log 2.
+  std::filesystem::create_directory(TempFileName(path_, 3));
+  ASSERT_TRUE(db->Put("a", "1").ok());
+
+  const Status s = db->Put("b", "2");
+  EXPECT_TRUE(s.IsIOError()) << s.ToString();
+  EXPECT_EQ(db->Put("c", "3"), s);
+  EXPECT_EQ(db->Delete("a"), s);
+  EXPECT_EQ(GetOrNotFound(db.get(), "a"), "1");
+  EXPECT_EQ(GetOrNotFound(db.get(), "b"), "NOT_FOUND");
+  db.reset();
+
+  // Log 1 was kept, so nothing acknowledged is lost.
+  std::filesystem::remove(TempFileName(path_, 3));
+  ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
+  EXPECT_EQ(GetOrNotFound(db.get(), "a"), "1");
+  EXPECT_EQ(GetOrNotFound(db.get(), "b"), "NOT_FOUND");
+  EXPECT_EQ(GetOrNotFound(db.get(), "c"), "NOT_FOUND");
+}
+
+TEST_F(DBTest, FlushFailsRatherThanWrapTheFileNumber) {
+  std::filesystem::create_directory(path_);
+  std::ofstream(WalFileName(path_, UINT64_MAX - 1)) << "";
+
+  // The new log takes the last number, so a flush has none left.
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("a", "1").ok());
+  EXPECT_TRUE(db->Put("b", "2").IsCorruption());
+  EXPECT_EQ(GetOrNotFound(db.get(), "a"), "1");
 }
 
 // A read-only mapping of `size` zero bytes that are never touched, so a test
