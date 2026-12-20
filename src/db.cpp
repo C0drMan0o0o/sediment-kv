@@ -12,6 +12,8 @@
 
 #include "sediment/filename.h"
 #include "sediment/recovery.h"
+#include "sediment/table_builder.h"
+#include "sediment/table_reader.h"
 
 namespace sediment {
 namespace {
@@ -34,11 +36,17 @@ std::string ParentDir(std::string path) {
   return slash == 0 ? "/" : path.substr(0, slash);
 }
 
-// Set `*logs` to the numbers of the logs in `dir`, oldest first, and
-// `*next_number` to the number for the next new file: one past every numbered
-// file, so that no existing file is overwritten.
-Status ScanDir(const std::string& dir, std::vector<uint64_t>* logs,
-               uint64_t* next_number) {
+// The numbered files in a database directory, each list in ascending order.
+struct DirContents {
+  std::vector<uint64_t> logs;
+  std::vector<uint64_t> tables;
+  std::vector<uint64_t> temps;
+  // The number for the next new file: one past every numbered file, so that
+  // no existing file is overwritten.
+  uint64_t next_number = 0;
+};
+
+Status ScanDir(const std::string& dir, DirContents* contents) {
   std::vector<std::string> children;
   Status s = GetChildren(dir, &children);
   if (!s.ok()) {
@@ -48,19 +56,30 @@ Status ScanDir(const std::string& dir, std::vector<uint64_t>* logs,
   for (const std::string& name : children) {
     uint64_t file_number = 0;
     FileType type{};
-    if (ParseFileName(name, &file_number, &type)) {
-      max_number = std::max(max_number, file_number);
-      if (type == FileType::kWal) {
-        logs->push_back(file_number);
-      }
+    if (!ParseFileName(name, &file_number, &type)) {
+      continue;
+    }
+    max_number = std::max(max_number, file_number);
+    switch (type) {
+      case FileType::kWal:
+        contents->logs.push_back(file_number);
+        break;
+      case FileType::kTable:
+        contents->tables.push_back(file_number);
+        break;
+      case FileType::kTemp:
+        contents->temps.push_back(file_number);
+        break;
     }
   }
   if (max_number == std::numeric_limits<uint64_t>::max()) {
     // Wrapping to 0 would truncate any existing file numbered 0.
     return Status::Corruption(dir + ": file numbers exhausted");
   }
-  std::ranges::sort(*logs);
-  *next_number = max_number + 1;
+  std::ranges::sort(contents->logs);
+  std::ranges::sort(contents->tables);
+  std::ranges::sort(contents->temps);
+  contents->next_number = max_number + 1;
   return Status::OK();
 }
 
@@ -80,16 +99,72 @@ Status ReplayLogs(const std::string& dir, const std::vector<uint64_t>& logs,
   return Status::OK();
 }
 
+// Raise `*last_sequence` to the highest sequence number in the table at
+// `path`. Reads the whole table, so a damaged block anywhere is Corruption.
+Status ScanTableSequences(const std::string& path,
+                          SequenceNumber* last_sequence) {
+  uint64_t size = 0;
+  std::unique_ptr<RandomAccessFile> file;
+  std::unique_ptr<Table> table;
+  Status s = GetFileSize(path, &size);
+  if (s.ok()) {
+    s = NewRandomAccessFile(path, &file);
+  }
+  if (s.ok()) {
+    s = Table::Open(std::move(file), size, CompareInternalKeys, &table);
+  }
+  if (!s.ok()) {
+    return s;
+  }
+  Table::Iterator it = table->NewIterator();
+  for (it.SeekToFirst(); it.Valid(); it.Next()) {
+    ParsedInternalKey key;
+    s = ParseInternalKey(it.key(), &key);
+    if (!s.ok()) {
+      return s;
+    }
+    *last_sequence = std::max(*last_sequence, key.sequence);
+  }
+  return it.status();
+}
+
+// Write `mem` to the table numbered `number`. It is written under a temporary
+// name and renamed into place once synced, so a .sst file is always complete.
+// On failure the temporary file may be left behind for DB::Open to delete.
+Status WriteLevel0Table(const MemTable& mem, const std::string& dbname,
+                        uint64_t number) {
+  const std::string temp = TempFileName(dbname, number);
+  TableInfo info;
+  Status s = WriteMemTableToTable(mem, TableBuilderOptions(), temp, &info);
+  if (s.ok()) {
+    s = RenameFile(temp, TableFileName(dbname, number));
+  }
+  if (s.ok()) {
+    s = SyncDir(dbname);
+  }
+  return s;
+}
+
+bool IsEmpty(const MemTable& mem) {
+  MemTable::Iterator it(&mem);
+  it.SeekToFirst();
+  return !it.Valid();
+}
+
 }  // namespace
 
-DB::DB(const Options& options, std::unique_ptr<FileLock> lock,
+DB::DB(const Options& options, std::string dbname,
+       std::unique_ptr<FileLock> lock, std::vector<uint64_t> logs,
        std::unique_ptr<wal::Writer> log, std::unique_ptr<MemTable> mem,
-       SequenceNumber last_sequence)
+       SequenceNumber last_sequence, uint64_t next_file_number)
     : options_(options),
+      dbname_(std::move(dbname)),
       lock_(std::move(lock)),
+      logs_(std::move(logs)),
       log_(std::move(log)),
       mem_(std::move(mem)),
-      last_sequence_(last_sequence) {}
+      last_sequence_(last_sequence),
+      next_file_number_(next_file_number) {}
 
 Status DB::Open(const Options& options, const std::string& path,
                 std::unique_ptr<DB>* db) {
@@ -116,14 +191,30 @@ Status DB::Open(const Options& options, const std::string& path,
   // Replayed logs are kept: until the memtable is flushed to a table they hold
   // its only durable copy. Numbering past them keeps them from being truncated
   // by the new log.
-  std::vector<uint64_t> logs;
-  uint64_t log_number = 0;
-  s = ScanDir(path, &logs, &log_number);
+  DirContents contents;
+  s = ScanDir(path, &contents);
+  // A temporary file is a table whose flush did not finish. Its writes are
+  // still in the logs, which are only deleted once the table is in place.
+  for (const uint64_t number : contents.temps) {
+    if (s.ok()) {
+      s = RemoveFile(TempFileName(path, number));
+    }
+  }
   auto mem = std::make_unique<MemTable>();
   SequenceNumber last_sequence = 0;
   if (s.ok()) {
-    s = ReplayLogs(path, logs, mem.get(), &last_sequence);
+    s = ReplayLogs(path, contents.logs, mem.get(), &last_sequence);
   }
+  // A flush deletes the logs it replaces, so the newest sequence number may
+  // survive only in a table. Reusing it would give a new write the internal
+  // key of an older one. Until the manifest records the last sequence number,
+  // every table is read to find it.
+  for (const uint64_t number : contents.tables) {
+    if (s.ok()) {
+      s = ScanTableSequences(TableFileName(path, number), &last_sequence);
+    }
+  }
+  const uint64_t log_number = contents.next_number;
   std::unique_ptr<WritableFile> log_file;
   if (s.ok()) {
     s = NewWritableFile(WalFileName(path, log_number), &log_file);
@@ -137,9 +228,12 @@ Status DB::Open(const Options& options, const std::string& path,
     return s;
   }
 
-  db->reset(new DB(options, std::move(lock),
+  contents.logs.push_back(log_number);
+  // If the log took the largest number, log_number + 1 wraps to 0, which
+  // FlushMemTable treats as exhausted.
+  db->reset(new DB(options, path, std::move(lock), std::move(contents.logs),
                    std::make_unique<wal::Writer>(std::move(log_file)),
-                   std::move(mem), last_sequence));
+                   std::move(mem), last_sequence, log_number + 1));
   return Status::OK();
 }
 
@@ -170,16 +264,77 @@ Status DB::Write(ValueType type, std::string_view key, std::string_view value) {
     return Status::InvalidArgument("value too large");
   }
 
+  if (!error_.ok()) {
+    return error_;
+  }
+  // An empty memtable is never flushed, however small the limit: its arena
+  // already holds the skiplist's head node.
+  if (mem_->ApproximateMemoryUsage() >= options_.memtable_bytes &&
+      !IsEmpty(*mem_)) {
+    Status s = FlushMemTable();
+    if (!s.ok()) {
+      error_ = s;
+      return s;
+    }
+  }
+
   // Log first, so the memtable never holds a write the log might lack.
   const SequenceNumber sequence = last_sequence_ + 1;
   entry_.clear();
   EncodeLogEntry(&entry_, sequence, type, key, value);
   Status s = log_->AddRecord(entry_, options_.sync_writes);
   if (!s.ok()) {
+    error_ = s;
     return s;
   }
   mem_->Add(sequence, type, key, value);
   last_sequence_ = sequence;
+  return Status::OK();
+}
+
+Status DB::FlushMemTable() {
+  // Two numbers are needed. Wrapping to 0 could name an existing file.
+  if (next_file_number_ == 0 ||
+      next_file_number_ == std::numeric_limits<uint64_t>::max()) {
+    return Status::Corruption(dbname_ + ": file numbers exhausted");
+  }
+  const uint64_t log_number = next_file_number_++;
+  const uint64_t table_number = next_file_number_++;
+
+  // Start the new log first, so that once the table is in place every older
+  // log holds only writes the table has. As in Open, the new log's directory
+  // entry is synced before any write to it can be acknowledged.
+  std::unique_ptr<WritableFile> log_file;
+  Status s = NewWritableFile(WalFileName(dbname_, log_number), &log_file);
+  if (s.ok()) {
+    s = SyncDir(dbname_);
+  }
+  if (s.ok()) {
+    s = log_->Close();
+  }
+  if (!s.ok()) {
+    return s;
+  }
+  log_ = std::make_unique<wal::Writer>(std::move(log_file));
+  logs_.push_back(log_number);
+
+  s = WriteLevel0Table(*mem_, dbname_, table_number);
+  if (!s.ok()) {
+    return s;
+  }
+  mem_ = std::make_unique<MemTable>();
+
+  // The table is durable, so the older logs are no longer needed. If a crash
+  // undoes a deletion, the log is replayed again on open; its writes are then
+  // in both a table and the memtable, under the same internal keys, which is
+  // harmless.
+  while (logs_.size() > 1) {
+    s = RemoveFile(WalFileName(dbname_, logs_.front()));
+    if (!s.ok()) {
+      return s;
+    }
+    logs_.erase(logs_.begin());
+  }
   return Status::OK();
 }
 

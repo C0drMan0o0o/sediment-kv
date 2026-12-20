@@ -4,7 +4,7 @@
 
 A persistent, crash-safe key-value store written in C++20, built on a log-structured merge-tree (LSM-tree): write-ahead log, memtable, SSTables and leveled compaction.
 
-> **Status: work in progress.** The storage building blocks exist and are tested on their own: a memtable, a write-ahead log with crash recovery, and SSTables that a memtable can be flushed to, looked up in and scanned in order. `DB::Open` creates and locks a database directory and replays its write-ahead logs; `Put` and `Delete` are logged before they are applied, and `Get` reads them back. Everything is held in the memtable for now. Next up: flushing the memtable to SSTables and reading across them. Usage examples will be added once the read path is complete.
+> **Status: work in progress.** The storage building blocks exist and are tested on their own: a memtable, a write-ahead log with crash recovery, and SSTables that a memtable can be flushed to, looked up in and scanned in order. `DB::Open` creates and locks a database directory and replays its write-ahead logs; `Put` and `Delete` are logged before they are applied, and a full memtable is flushed to a level-0 SSTable, after which the logs it replaces are deleted. `Get` reads the memtable only for now. Next up: reading across the flushed SSTables. Usage examples will be added once the read path is complete.
 
 ## Components
 

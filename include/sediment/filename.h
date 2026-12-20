@@ -12,10 +12,14 @@ namespace sediment {
 enum class FileType : uint8_t {
   kWal,
   kTable,
+  // A file being written, renamed into place once complete: 000046.tmp. One
+  // found on open was left by a crash and is deleted.
+  kTemp,
 };
 
 std::string WalFileName(const std::string& dbname, uint64_t number);
 std::string TableFileName(const std::string& dbname, uint64_t number);
+std::string TempFileName(const std::string& dbname, uint64_t number);
 
 // The file DB::Open locks so that only one handle uses the directory.
 std::string LockFileName(const std::string& dbname);

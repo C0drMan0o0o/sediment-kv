@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -275,6 +276,29 @@ Status GetChildren(const std::string& path, std::vector<std::string>* names) {
   if (errno != 0) {
     return PosixError(path, errno);
   }
+  return Status::OK();
+}
+
+Status RemoveFile(const std::string& path) {
+  if (::unlink(path.c_str()) != 0) {
+    return PosixError(path, errno);
+  }
+  return Status::OK();
+}
+
+Status RenameFile(const std::string& from, const std::string& to) {
+  if (::rename(from.c_str(), to.c_str()) != 0) {
+    return PosixError(from + " -> " + to, errno);
+  }
+  return Status::OK();
+}
+
+Status GetFileSize(const std::string& path, uint64_t* size) {
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) {
+    return PosixError(path, errno);
+  }
+  *size = static_cast<uint64_t>(st.st_size);
   return Status::OK();
 }
 
