@@ -504,6 +504,131 @@ TEST_F(DBTest, FlushesSplitWritesAcrossTablesInSequenceOrder) {
   }
 }
 
+TEST_F(DBTest, GetReadsFlushedWritesAcrossReopen) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("a", "1").ok());
+  ASSERT_TRUE(db->Put("b", "").ok());
+  ASSERT_TRUE(db->Put("c", "3").ok());
+  ASSERT_EQ(FileNumbers(FileType::kTable).size(), 2U);
+  for (int round = 0; round < 2; ++round) {
+    EXPECT_EQ(GetOrNotFound(db.get(), "a"), "1");
+    EXPECT_EQ(GetOrNotFound(db.get(), "b"), "");
+    EXPECT_EQ(GetOrNotFound(db.get(), "c"), "3");
+    EXPECT_EQ(GetOrNotFound(db.get(), "missing"), "NOT_FOUND");
+    db.reset();
+    ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  }
+}
+
+TEST_F(DBTest, GetReturnsTheNewestVersionAcrossTables) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  // Every write flushes the one before it, so each version of "k" is first
+  // read from the memtable and then from the newest of several tables.
+  for (const std::string value : {"v1", "v2", "v3"}) {
+    ASSERT_TRUE(db->Put("k", value).ok());
+    EXPECT_EQ(GetOrNotFound(db.get(), "k"), value);
+    ASSERT_TRUE(db->Put("other", "x").ok());
+    EXPECT_EQ(GetOrNotFound(db.get(), "k"), value);
+  }
+  db.reset();
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  EXPECT_EQ(GetOrNotFound(db.get(), "k"), "v3");
+}
+
+TEST_F(DBTest, TombstoneHidesValuesInOlderTables) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("k", "v1").ok());
+  // The tombstone is in the memtable, the value in a table.
+  ASSERT_TRUE(db->Delete("k").ok());
+  EXPECT_EQ(GetOrNotFound(db.get(), "k"), "NOT_FOUND");
+  // Now both are in tables.
+  ASSERT_TRUE(db->Put("other", "x").ok());
+  EXPECT_EQ(GetOrNotFound(db.get(), "k"), "NOT_FOUND");
+  db.reset();
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  EXPECT_EQ(GetOrNotFound(db.get(), "k"), "NOT_FOUND");
+  // A later put is visible again, from the memtable and then from a table.
+  ASSERT_TRUE(db->Put("k", "v2").ok());
+  EXPECT_EQ(GetOrNotFound(db.get(), "k"), "v2");
+  ASSERT_TRUE(db->Put("other", "y").ok());
+  EXPECT_EQ(GetOrNotFound(db.get(), "k"), "v2");
+}
+
+TEST_F(DBTest, MixedWorkloadReadsCorrectlyAcrossFlushesAndReopen) {
+  constexpr int kCount = 1000;
+  const Options options = WithMemTableBytes(size_t{16} << 10U);
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(options, path_, &db).ok());
+  WriteMixedWorkload(db.get(), kCount);
+  EXPECT_GE(FileNumbers(FileType::kTable).size(), 3U);
+  CheckMixedWorkload(db.get(), kCount);
+  db.reset();
+
+  ASSERT_TRUE(DB::Open(options, path_, &db).ok());
+  CheckMixedWorkload(db.get(), kCount);
+}
+
+TEST_F(DBTest, DamagedTableFailsGetRatherThanReturnAnOlderValue) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("k", "old").ok());
+  ASSERT_TRUE(db->Put("k", "new").ok());
+  ASSERT_TRUE(db->Put("z", "x").ok());
+  // Tables 3 and 5 hold "old" and "new". Damage the newer one in place.
+  {
+    std::fstream f(TableFileName(path_, 5),
+                   std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(0);
+    f.put('\xff');
+  }
+  std::string value = "untouched";
+  const Status s = db->Get("k", &value);
+  EXPECT_TRUE(s.IsCorruption()) << s.ToString();
+  EXPECT_EQ(value, "untouched");
+  // The memtable is searched first, so its keys are still readable.
+  EXPECT_EQ(GetOrNotFound(db.get(), "z"), "x");
+}
+
+TEST_F(DBTest, StaleLogDoesNotHideNewerVersionsInATable) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
+  ASSERT_TRUE(db->Put("k", "old").ok());
+  const std::string saved = (root_ / "saved.wal").string();
+  std::filesystem::copy_file(WalFileName(path_, 1), saved);
+  ASSERT_TRUE(db->Put("k", "new").ok());
+  db.reset();
+  // Flush both versions to table 4 and delete logs 1 and 2.
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("z", "x").ok());
+  db.reset();
+  ASSERT_FALSE(std::filesystem::exists(WalFileName(path_, 1)));
+  // Bring back log 1 without its last record, as if power loss had undone its
+  // deletion and also lost its unsynced tail.
+  std::filesystem::copy_file(saved, WalFileName(path_, 1));
+
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  EXPECT_EQ(GetOrNotFound(db.get(), "k"), "new");
+  // Nor may the next flush write the old version to a newer table.
+  ASSERT_TRUE(db->Put("y", "x").ok());
+  EXPECT_EQ(GetOrNotFound(db.get(), "k"), "new");
+}
+
+TEST_F(DBTest, WritesStayReadableWhenAFlushCannotDeleteItsLog) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("a", "1").ok());
+  // A directory in place of log 1 makes its deletion fail, after the table is
+  // written and the memtable replaced.
+  std::filesystem::remove(WalFileName(path_, 1));
+  std::filesystem::create_directory(WalFileName(path_, 1));
+  EXPECT_TRUE(db->Put("b", "2").IsIOError());
+  EXPECT_EQ(GetOrNotFound(db.get(), "a"), "1");
+  EXPECT_EQ(GetOrNotFound(db.get(), "b"), "NOT_FOUND");
+}
+
 TEST_F(DBTest, FirstFlushDeletesEveryReplayedWal) {
   std::unique_ptr<DB> db;
   ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
@@ -539,7 +664,7 @@ TEST_F(DBTest, ReopenContinuesPastSequenceNumbersOnlyInTables) {
             (std::vector<TableEntry>{{"c", 2, ValueType::kValue, "3"}}));
 }
 
-TEST_F(DBTest, WalWhoseWritesAreAlsoInATableReplaysHarmlessly) {
+TEST_F(DBTest, WalWhoseWritesAreAlsoInATableIsNotReplayed) {
   std::unique_ptr<DB> db;
   ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
   ASSERT_TRUE(db->Put("a", "1").ok());
@@ -558,16 +683,15 @@ TEST_F(DBTest, WalWhoseWritesAreAlsoInATableReplaysHarmlessly) {
   ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
   EXPECT_EQ(GetOrNotFound(db.get(), "a"), "1");
   EXPECT_EQ(GetOrNotFound(db.get(), "b"), "2");
-  // The next flush (log 6, table 7) writes "a" again under the same internal
-  // key and deletes every older log.
+  // The next flush (log 6, table 7) does not write "a" again, and deletes
+  // every older log.
   ASSERT_TRUE(db->Put("c", "3").ok());
   EXPECT_EQ(Children(), (std::vector<std::string>{"000004.sst", "000006.wal",
                                                   "000007.sst", "LOCK"}));
   EXPECT_EQ(ReadTable(TableFileName(path_, 4)),
             (std::vector<TableEntry>{{"a", 1, ValueType::kValue, "1"}}));
   EXPECT_EQ(ReadTable(TableFileName(path_, 7)),
-            (std::vector<TableEntry>{{"a", 1, ValueType::kValue, "1"},
-                                     {"b", 2, ValueType::kValue, "2"}}));
+            (std::vector<TableEntry>{{"b", 2, ValueType::kValue, "2"}}));
   EXPECT_EQ(GetOrNotFound(db.get(), "c"), "3");
 }
 

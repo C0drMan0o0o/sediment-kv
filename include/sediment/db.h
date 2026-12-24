@@ -11,6 +11,7 @@
 #include "sediment/memtable.h"
 #include "sediment/options.h"
 #include "sediment/status.h"
+#include "sediment/table_reader.h"
 #include "sediment/wal.h"
 
 namespace sediment {
@@ -38,9 +39,10 @@ class DB {
   // Remove `key`, if present. Logged and synced as Put is.
   Status Delete(std::string_view key);
 
-  // Set `*value` to the newest value of `key` in memory. Returns NotFound if
-  // the key was never written or its newest write is a Delete. Tables are not
-  // read yet, so a key whose newest write was flushed is also NotFound.
+  // Set `*value` to the newest value of `key`. Returns NotFound if the key was
+  // never written or its newest write is a Delete, and Corruption or IOError if
+  // a table that may hold the newest write cannot be read. `*value` is set only
+  // on OK.
   Status Get(std::string_view key, std::string* value) const;
 
   DB(const DB&) = delete;
@@ -52,8 +54,8 @@ class DB {
  private:
   DB(const Options& options, std::string dbname, std::unique_ptr<FileLock> lock,
      std::vector<uint64_t> logs, std::unique_ptr<wal::Writer> log,
-     std::unique_ptr<MemTable> mem, SequenceNumber last_sequence,
-     uint64_t next_file_number);
+     std::unique_ptr<MemTable> mem, std::vector<std::unique_ptr<Table>> tables,
+     SequenceNumber last_sequence, uint64_t next_file_number);
 
   Status Write(ValueType type, std::string_view key, std::string_view value);
 
@@ -71,6 +73,10 @@ class DB {
   std::vector<uint64_t> logs_;
   std::unique_ptr<wal::Writer> log_;
   std::unique_ptr<MemTable> mem_;
+  // Every level-0 table, oldest first. Each holds only writes newer than those
+  // in the tables before it and older than those in mem_, so the first version
+  // of a key found searching from the newest end is its newest version.
+  std::vector<std::unique_ptr<Table>> tables_;
   // Sequence number of the newest write, 0 before the first.
   SequenceNumber last_sequence_;
   // Number for the next new log or table; 0 once the numbers are exhausted.

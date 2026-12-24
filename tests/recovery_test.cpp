@@ -74,6 +74,21 @@ TEST_F(RecoveryTest, ReplaysPutsAndDeletesIntoMemtable) {
   EXPECT_EQ(value, "two");
 }
 
+TEST_F(RecoveryTest, SkipsEntriesUpToTheFlushedSequence) {
+  WriteRecords({Entry(1, ValueType::kValue, "a", "one"),
+                Entry(2, ValueType::kValue, "b", "two"),
+                Entry(3, ValueType::kValue, "c", "three")});
+  MemTable mem;
+  RecoveryStats stats;
+  ASSERT_TRUE(RecoverFromLog(Path(), &mem, &stats, 2).ok());
+
+  EXPECT_EQ(stats.records, 1u);
+  EXPECT_EQ(stats.last_sequence, 3u);
+  std::string value;
+  EXPECT_EQ(mem.Get("b", 3, &value), MemTable::GetResult::kNotFound);
+  EXPECT_EQ(mem.Get("c", 3, &value), MemTable::GetResult::kFound);
+}
+
 TEST_F(RecoveryTest, EmptyLogRecoversNothing) {
   WriteRecords({});
   MemTable mem;
