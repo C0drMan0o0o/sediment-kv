@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -83,14 +84,19 @@ Status ScanDir(const std::string& dir, DirContents* contents) {
   return Status::OK();
 }
 
-// Replay the logs numbered `logs`, in order, into `mem`, and set
-// `*last_sequence` to the highest sequence number found (0 if none).
+// Replay the logs numbered `logs`, in order, into `mem`, and raise
+// `*last_sequence` to the highest sequence number found. On entry it is the
+// highest in any table, and log entries up to it are skipped. A table holds
+// every write up to its highest, so they are in a table already, and if the
+// log has lost its tail they may be older than the versions there. The
+// memtable is searched first, so replaying them would hide those versions.
 Status ReplayLogs(const std::string& dir, const std::vector<uint64_t>& logs,
                   MemTable* mem, SequenceNumber* last_sequence) {
-  *last_sequence = 0;
+  const SequenceNumber flushed_sequence = *last_sequence;
   for (const uint64_t number : logs) {
     RecoveryStats stats;
-    Status s = RecoverFromLog(WalFileName(dir, number), mem, &stats);
+    Status s =
+        RecoverFromLog(WalFileName(dir, number), mem, &stats, flushed_sequence);
     if (!s.ok()) {
       return s;
     }
@@ -99,27 +105,26 @@ Status ReplayLogs(const std::string& dir, const std::vector<uint64_t>& logs,
   return Status::OK();
 }
 
-// Raise `*last_sequence` to the highest sequence number in the table at
-// `path`. Reads the whole table, so a damaged block anywhere is Corruption.
-Status ScanTableSequences(const std::string& path,
-                          SequenceNumber* last_sequence) {
+Status OpenTable(const std::string& path, std::unique_ptr<Table>* table) {
   uint64_t size = 0;
   std::unique_ptr<RandomAccessFile> file;
-  std::unique_ptr<Table> table;
   Status s = GetFileSize(path, &size);
   if (s.ok()) {
     s = NewRandomAccessFile(path, &file);
   }
   if (s.ok()) {
-    s = Table::Open(std::move(file), size, CompareInternalKeys, &table);
+    s = Table::Open(std::move(file), size, CompareInternalKeys, table);
   }
-  if (!s.ok()) {
-    return s;
-  }
-  Table::Iterator it = table->NewIterator();
+  return s;
+}
+
+// Raise `*last_sequence` to the highest sequence number in `table`. Reads the
+// whole table, so a damaged block anywhere is Corruption.
+Status ScanTableSequences(const Table& table, SequenceNumber* last_sequence) {
+  Table::Iterator it = table.NewIterator();
   for (it.SeekToFirst(); it.Valid(); it.Next()) {
     ParsedInternalKey key;
-    s = ParseInternalKey(it.key(), &key);
+    Status s = ParseInternalKey(it.key(), &key);
     if (!s.ok()) {
       return s;
     }
@@ -156,13 +161,15 @@ bool IsEmpty(const MemTable& mem) {
 DB::DB(const Options& options, std::string dbname,
        std::unique_ptr<FileLock> lock, std::vector<uint64_t> logs,
        std::unique_ptr<wal::Writer> log, std::unique_ptr<MemTable> mem,
-       SequenceNumber last_sequence, uint64_t next_file_number)
+       std::vector<std::unique_ptr<Table>> tables, SequenceNumber last_sequence,
+       uint64_t next_file_number)
     : options_(options),
       dbname_(std::move(dbname)),
       lock_(std::move(lock)),
       logs_(std::move(logs)),
       log_(std::move(log)),
       mem_(std::move(mem)),
+      tables_(std::move(tables)),
       last_sequence_(last_sequence),
       next_file_number_(next_file_number) {}
 
@@ -200,19 +207,27 @@ Status DB::Open(const Options& options, const std::string& path,
       s = RemoveFile(TempFileName(path, number));
     }
   }
-  auto mem = std::make_unique<MemTable>();
-  SequenceNumber last_sequence = 0;
-  if (s.ok()) {
-    s = ReplayLogs(path, contents.logs, mem.get(), &last_sequence);
-  }
   // A flush deletes the logs it replaces, so the newest sequence number may
   // survive only in a table. Reusing it would give a new write the internal
   // key of an older one. Until the manifest records the last sequence number,
   // every table is read to find it.
+  std::vector<std::unique_ptr<Table>> tables;
+  SequenceNumber last_sequence = 0;
   for (const uint64_t number : contents.tables) {
+    std::unique_ptr<Table> table;
     if (s.ok()) {
-      s = ScanTableSequences(TableFileName(path, number), &last_sequence);
+      s = OpenTable(TableFileName(path, number), &table);
     }
+    if (s.ok()) {
+      s = ScanTableSequences(*table, &last_sequence);
+    }
+    if (s.ok()) {
+      tables.push_back(std::move(table));
+    }
+  }
+  auto mem = std::make_unique<MemTable>();
+  if (s.ok()) {
+    s = ReplayLogs(path, contents.logs, mem.get(), &last_sequence);
   }
   const uint64_t log_number = contents.next_number;
   std::unique_ptr<WritableFile> log_file;
@@ -233,7 +248,8 @@ Status DB::Open(const Options& options, const std::string& path,
   // FlushMemTable treats as exhausted.
   db->reset(new DB(options, path, std::move(lock), std::move(contents.logs),
                    std::make_unique<wal::Writer>(std::move(log_file)),
-                   std::move(mem), last_sequence, log_number + 1));
+                   std::move(mem), std::move(tables), last_sequence,
+                   log_number + 1));
   return Status::OK();
 }
 
@@ -250,8 +266,32 @@ Status DB::Get(std::string_view key, std::string* value) const {
   if (key.size() > kMaxKeySize) {
     return Status::NotFound();
   }
-  if (mem_->Get(key, last_sequence_, value) == MemTable::GetResult::kFound) {
-    return Status::OK();
+  // Search from the newest source to the oldest and stop at the first version
+  // of the key, even if it is a tombstone: any others are older.
+  switch (mem_->Get(key, last_sequence_, value)) {
+    case MemTable::GetResult::kFound:
+      return Status::OK();
+    case MemTable::GetResult::kDeleted:
+      return Status::NotFound();
+    case MemTable::GetResult::kNotFound:
+      break;
+  }
+  for (const auto& table : std::views::reverse(tables_)) {
+    Table::LookupResult result{};
+    Status s = table->Get(key, last_sequence_, value, &result);
+    if (!s.ok()) {
+      // An older table might have a version, but returning it could hide a
+      // newer one that this table failed to give.
+      return s;
+    }
+    switch (result) {
+      case Table::LookupResult::kFound:
+        return Status::OK();
+      case Table::LookupResult::kDeleted:
+        return Status::NotFound();
+      case Table::LookupResult::kNotFound:
+        break;
+    }
   }
   return Status::NotFound();
 }
@@ -318,16 +358,22 @@ Status DB::FlushMemTable() {
   log_ = std::make_unique<wal::Writer>(std::move(log_file));
   logs_.push_back(log_number);
 
+  // Open the table before dropping the memtable, so that its writes stay
+  // readable if that fails.
+  std::unique_ptr<Table> table;
   s = WriteLevel0Table(*mem_, dbname_, table_number);
+  if (s.ok()) {
+    s = OpenTable(TableFileName(dbname_, table_number), &table);
+  }
   if (!s.ok()) {
     return s;
   }
+  tables_.push_back(std::move(table));
   mem_ = std::make_unique<MemTable>();
 
   // The table is durable, so the older logs are no longer needed. If a crash
-  // undoes a deletion, the log is replayed again on open; its writes are then
-  // in both a table and the memtable, under the same internal keys, which is
-  // harmless.
+  // undoes a deletion, the next open skips the log's entries, since a table
+  // has them.
   while (logs_.size() > 1) {
     s = RemoveFile(WalFileName(dbname_, logs_.front()));
     if (!s.ok()) {

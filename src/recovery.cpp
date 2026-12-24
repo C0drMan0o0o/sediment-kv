@@ -73,7 +73,7 @@ void EncodeLogEntry(std::string* dst, SequenceNumber sequence, ValueType type,
 }
 
 Status RecoverFromLog(const std::string& path, MemTable* memtable,
-                      RecoveryStats* stats) {
+                      RecoveryStats* stats, SequenceNumber flushed_sequence) {
   *stats = RecoveryStats();
   std::unique_ptr<SequentialFile> file;
   Status s = NewSequentialFile(path, &file);
@@ -91,6 +91,9 @@ Status RecoverFromLog(const std::string& path, MemTable* memtable,
     s = DecodeLogEntry(record, &sequence, &type, &key, &value);
     if (!s.ok()) {
       return s;
+    }
+    if (sequence <= flushed_sequence) {
+      continue;
     }
     memtable->Add(sequence, type, key, value);
     ++stats->records;

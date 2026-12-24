@@ -34,7 +34,12 @@ struct RecoveryStats {
 // torn tail (Corruption; see wal::Reader), or if an intact frame holds an
 // undecodable entry (Corruption), since the CRC rules out a torn write as the
 // cause. `stats` describes what was replayed in every case.
+//
+// Entries with a sequence number <= `flushed_sequence` are checked but not
+// applied or counted: a table already holds them. Sequence numbers start at 1,
+// so the default of 0 applies every entry.
 Status RecoverFromLog(const std::string& path, MemTable* memtable,
-                      RecoveryStats* stats);
+                      RecoveryStats* stats,
+                      SequenceNumber flushed_sequence = 0);
 
 }  // namespace sediment
