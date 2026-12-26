@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -14,6 +15,10 @@ using SequenceNumber = uint64_t;
 inline constexpr uint64_t kTagTypeBits = 8;
 inline constexpr SequenceNumber kMaxSequenceNumber =
     (uint64_t{1} << (64 - kTagTypeBits)) - 1;
+
+// The longest user key: lengths are stored as varint32, and an internal key
+// also needs room for the 8-byte tag. DB rejects longer keys.
+inline constexpr size_t kMaxKeySize = UINT32_MAX - 8;
 
 // The numeric values are part of the on-disk format; do not reorder.
 // Tags sort descending, so at the same sequence number a put (1) sorts before

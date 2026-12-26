@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "sediment/db_iterator.h"
 #include "sediment/filename.h"
 #include "sediment/recovery.h"
 #include "sediment/table_builder.h"
@@ -19,9 +20,7 @@
 namespace sediment {
 namespace {
 
-// Lengths are stored as varint32, and a key also needs room for the 8-byte tag;
-// see EncodeLogEntry and MemTable::Add.
-constexpr size_t kMaxKeySize = UINT32_MAX - 8;
+// Lengths are stored as varint32; see EncodeLogEntry and MemTable::Add.
 constexpr size_t kMaxValueSize = UINT32_MAX;
 
 // The directory containing `path`: "." for a bare name, "/" for a top-level
@@ -160,9 +159,9 @@ bool IsEmpty(const MemTable& mem) {
 
 DB::DB(const Options& options, std::string dbname,
        std::unique_ptr<FileLock> lock, std::vector<uint64_t> logs,
-       std::unique_ptr<wal::Writer> log, std::unique_ptr<MemTable> mem,
-       std::vector<std::unique_ptr<Table>> tables, SequenceNumber last_sequence,
-       uint64_t next_file_number)
+       std::unique_ptr<wal::Writer> log, std::shared_ptr<MemTable> mem,
+       std::vector<std::shared_ptr<const Table>> tables,
+       SequenceNumber last_sequence, uint64_t next_file_number)
     : options_(options),
       dbname_(std::move(dbname)),
       lock_(std::move(lock)),
@@ -211,7 +210,7 @@ Status DB::Open(const Options& options, const std::string& path,
   // survive only in a table. Reusing it would give a new write the internal
   // key of an older one. Until the manifest records the last sequence number,
   // every table is read to find it.
-  std::vector<std::unique_ptr<Table>> tables;
+  std::vector<std::shared_ptr<const Table>> tables;
   SequenceNumber last_sequence = 0;
   for (const uint64_t number : contents.tables) {
     std::unique_ptr<Table> table;
@@ -225,7 +224,7 @@ Status DB::Open(const Options& options, const std::string& path,
       tables.push_back(std::move(table));
     }
   }
-  auto mem = std::make_unique<MemTable>();
+  auto mem = std::make_shared<MemTable>();
   if (s.ok()) {
     s = ReplayLogs(path, contents.logs, mem.get(), &last_sequence);
   }
@@ -294,6 +293,10 @@ Status DB::Get(std::string_view key, std::string* value) const {
     }
   }
   return Status::NotFound();
+}
+
+std::unique_ptr<Iterator> DB::NewIterator() const {
+  return std::make_unique<DBIterator>(mem_, tables_, last_sequence_);
 }
 
 Status DB::Write(ValueType type, std::string_view key, std::string_view value) {
@@ -369,7 +372,7 @@ Status DB::FlushMemTable() {
     return s;
   }
   tables_.push_back(std::move(table));
-  mem_ = std::make_unique<MemTable>();
+  mem_ = std::make_shared<MemTable>();
 
   // The table is durable, so the older logs are no longer needed. If a crash
   // undoes a deletion, the next open skips the log's entries, since a table

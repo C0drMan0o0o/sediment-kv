@@ -148,6 +148,33 @@ TEST(MemTable, IteratorYieldsInternalKeyOrder) {
   EXPECT_EQ(got, expected);
 }
 
+TEST(MemTable, IteratorSeekFindsTheFirstEntryNotBeforeTheTarget) {
+  MemTable mem;
+  mem.Add(1, ValueType::kValue, "b", "old");
+  mem.Add(3, ValueType::kValue, "b", "new");
+  mem.Add(4, ValueType::kDeletion, "d", "");
+
+  const auto seek = [&mem](std::string_view key, SequenceNumber sequence) {
+    std::string target;
+    AppendInternalKey(
+        &target,
+        {.user_key = key, .sequence = sequence, .type = ValueType::kValue});
+    MemTable::Iterator it(&mem);
+    it.Seek(target);
+    EXPECT_TRUE(it.status().ok());
+    ParsedInternalKey parsed;
+    if (!it.Valid() || !ParseInternalKey(it.key(), &parsed).ok()) {
+      return std::string("end");
+    }
+    return std::string(parsed.user_key) + "@" + std::to_string(parsed.sequence);
+  };
+  EXPECT_EQ(seek("", 9), "b@3");
+  EXPECT_EQ(seek("b", 3), "b@3");
+  EXPECT_EQ(seek("b", 2), "b@1");
+  EXPECT_EQ(seek("b", 0), "d@4");
+  EXPECT_EQ(seek("e", 9), "end");
+}
+
 #ifndef NDEBUG
 // Lengths are stored as varint32. Each view below claims more than 4 GiB over
 // a 1-byte buffer, which is safe only because the length check comes before

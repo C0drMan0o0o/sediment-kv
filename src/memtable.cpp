@@ -90,6 +90,14 @@ MemTable::GetResult MemTable::Get(std::string_view key, SequenceNumber sequence,
   return GetResult::kFound;
 }
 
+void MemTable::Iterator::Seek(std::string_view target) {
+  assert(target.size() <= UINT32_MAX);
+  std::string probe;
+  PutVarint32(&probe, static_cast<uint32_t>(target.size()));
+  probe.append(target);
+  it_.Seek(probe.data());
+}
+
 std::string_view MemTable::Iterator::key() const {
   const char* key_end = nullptr;
   return GetLengthPrefixed(it_.key(), &key_end);
