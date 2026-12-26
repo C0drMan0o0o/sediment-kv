@@ -12,6 +12,8 @@ Decisions are recorded here as they are made, with the alternatives that were re
 | Key versions | Internal key = user key + (sequence, type) tag | Overwrite in place | See [Key encoding](#key-encoding) |
 | Directory lock | `flock(2)` on a `LOCK` file | `fcntl(F_SETLK)` record locks | See [Database directory](#database-directory) |
 | Point reads | Newest source first, stopping at the first version found | Search every source and compare sequence numbers | See [Read path](#read-path) |
+| Ordered scans | Heap merge over every source, filtered by sequence number | Linear search for the smallest source at each step | See [Range scans](#range-scans) |
+| Iterator lifetime | Snapshot that shares ownership of the memtable and tables | Any write invalidates iterators | See [Range scans](#range-scans) |
 | Memtable flush | In the write that fills the memtable | A background thread with an immutable memtable | See [Flush](#flush) |
 
 ## Byte views
@@ -247,6 +249,28 @@ The order is what makes a crash safe at any point. A WAL is deleted only after t
 **Errors.** If a table cannot be read, `Get` returns the `Corruption` or `IOError` rather than carry on to older tables. An older table might have a version of the key, but returning it could silently bring back a value that was overwritten or deleted.
 
 **Cost.** `DB` keeps every table open with its index block in memory, so each table searched costs one block read. A key that is missing, or only in the oldest table, costs one read per table. Bloom filters will skip most of those reads and compaction will bound the number of tables. Until compaction exists, open tables also count against the process's file descriptor limit (256 by default on macOS). Reaching it makes a flush, or the next open, fail with `IOError`; no acknowledged write is lost, and raising the limit (`ulimit -n`) and reopening recovers.
+
+## Range scans
+
+`DB::NewIterator` returns an ordered iterator over the live keys. It is built in layers, each with one job:
+
+1. **Sources.** `MemTable::Iterator` and `Table::Iterator` each yield their own entries in internal key order. Both implement the abstract `Iterator` interface (`iterator.h`), and so do the two layers above.
+2. **`MergingIterator`** merges the sources into one sequence in internal key order. It drops nothing and knows nothing about versions, so compaction can reuse it.
+3. **`DBIterator`** turns internal entries into user keys. Versions of a key arrive newest first, so the first one visible decides: a value is returned, a tombstone hides the key, and every later entry for the same key is skipped.
+
+**Heap, not linear search.** The merge keeps the sources in a binary heap by current key, so each step costs `O(log n)` comparisons for `n` sources. LevelDB scans all children at each step, which is simpler and fine when compaction keeps their number small. Here there is one source per level-0 table and no compaction yet, so there can be dozens.
+
+**Snapshot.** An iterator records the latest sequence number when it is created and skips anything newer, so it shows the database as it was at that moment. Writes made during a scan can land in the memtable being iterated: a skiplist insert never moves or frees a node, so the iterator stays valid and the sequence check hides the new entry.
+
+A flush is the harder case, because it replaces the memtable. The `DB` and its iterators therefore hold the memtable and tables through `std::shared_ptr`, and a replaced memtable is freed when the last iterator using it goes. The alternative, declaring that any write invalidates every iterator, needs no reference counts, but makes "scan and delete as you go" a use-after-free that shows up only when a write happens to trigger a flush. The cost is that a long-lived iterator keeps its memtable in memory. An iterator must still be destroyed before its `DB`.
+
+**Seek.** `Seek(user_key)` seeks every source to `(user_key, snapshot sequence, kValue)`, the same probe the point lookups use, then moves on to the first live key.
+
+**Errors.** If any source fails, the whole scan stops with its `Corruption` or `IOError`, and the error is sticky. Carrying on without the failed table could return values that it held a newer version or a tombstone for. As with every iterator here, the caller must check `status()` once `Valid()` turns false to tell the end from an error.
+
+**Cost.** Positioning reads one data block from every table, and each open iterator holds one block per table in memory. Old versions and tombstones are read and skipped, so a scan costs in proportion to the entries stored rather than the entries returned, until compaction removes them.
+
+**Testing.** `db_oracle_test.cpp` runs random puts, deletes, gets, seeks and scans against a `DB` and a `std::map` side by side, with reopens at random points and a snapshot iterator held across writes and flushes. It runs ten fixed seeds of 200,000 operations each, and any difference fails the test.
 
 ## Resources
 

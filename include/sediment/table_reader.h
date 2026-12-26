@@ -8,6 +8,7 @@
 #include "sediment/block_reader.h"
 #include "sediment/file.h"
 #include "sediment/internal_key.h"
+#include "sediment/iterator.h"
 #include "sediment/status.h"
 #include "sediment/table_builder.h"
 
@@ -88,22 +89,22 @@ class Table {
 // stops iteration with Corruption or IOError, and the error is sticky.
 // Movable, not copyable. Single-threaded, but a table may have any number of
 // iterators at once.
-class Table::Iterator {
+class Table::Iterator final : public sediment::Iterator {
  public:
-  bool Valid() const { return data_ != nullptr && data_->it.Valid(); }
-  const Status& status() const { return status_; }
+  bool Valid() const override { return data_ != nullptr && data_->it.Valid(); }
+  const Status& status() const override { return status_; }
 
   // Position at the first entry.
-  void SeekToFirst();
+  void SeekToFirst() override;
   // Position at the first entry whose key is >= `target`.
-  void Seek(std::string_view target);
+  void Seek(std::string_view target) override;
   // Advance to the next entry. Requires Valid().
-  void Next();
+  void Next() override;
 
   // Requires: Valid().
-  std::string_view key() const { return data_->it.key(); }
+  std::string_view key() const override { return data_->it.key(); }
   // Requires: Valid().
-  std::string_view value() const { return data_->it.value(); }
+  std::string_view value() const override { return data_->it.value(); }
 
  private:
   friend class Table;

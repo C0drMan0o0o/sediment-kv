@@ -8,6 +8,7 @@
 
 #include "sediment/file.h"
 #include "sediment/internal_key.h"
+#include "sediment/iterator.h"
 #include "sediment/memtable.h"
 #include "sediment/options.h"
 #include "sediment/status.h"
@@ -45,6 +46,13 @@ class DB {
   // on OK.
   Status Get(std::string_view key, std::string* value) const;
 
+  // Ordered iterator over every key that has a value, starting invalid. It is a
+  // snapshot: writes made after this call are not seen, and do not disturb it.
+  // Its Seek takes a user key. A table that cannot be read stops it with
+  // Corruption or IOError; check status() once Valid() is false. It keeps the
+  // memtable it started from in memory, and must be destroyed before the DB.
+  std::unique_ptr<Iterator> NewIterator() const;
+
   DB(const DB&) = delete;
   DB& operator=(const DB&) = delete;
   DB(DB&&) = delete;
@@ -54,7 +62,8 @@ class DB {
  private:
   DB(const Options& options, std::string dbname, std::unique_ptr<FileLock> lock,
      std::vector<uint64_t> logs, std::unique_ptr<wal::Writer> log,
-     std::unique_ptr<MemTable> mem, std::vector<std::unique_ptr<Table>> tables,
+     std::shared_ptr<MemTable> mem,
+     std::vector<std::shared_ptr<const Table>> tables,
      SequenceNumber last_sequence, uint64_t next_file_number);
 
   Status Write(ValueType type, std::string_view key, std::string_view value);
@@ -72,11 +81,12 @@ class DB {
   // The last one is log_'s.
   std::vector<uint64_t> logs_;
   std::unique_ptr<wal::Writer> log_;
-  std::unique_ptr<MemTable> mem_;
+  // Shared with iterators, which may outlast the flush that replaces it.
+  std::shared_ptr<MemTable> mem_;
   // Every level-0 table, oldest first. Each holds only writes newer than those
   // in the tables before it and older than those in mem_, so the first version
   // of a key found searching from the newest end is its newest version.
-  std::vector<std::unique_ptr<Table>> tables_;
+  std::vector<std::shared_ptr<const Table>> tables_;
   // Sequence number of the newest write, 0 before the first.
   SequenceNumber last_sequence_;
   // Number for the next new log or table; 0 once the numbers are exhausted.

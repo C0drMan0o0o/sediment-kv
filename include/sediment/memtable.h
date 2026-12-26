@@ -6,7 +6,9 @@
 
 #include "sediment/arena.h"
 #include "sediment/internal_key.h"
+#include "sediment/iterator.h"
 #include "sediment/skiplist.h"
+#include "sediment/status.h"
 
 namespace sediment {
 
@@ -58,21 +60,26 @@ class MemTable {
 // internal_key.h) in CompareInternalKeys order. key() and value() view the
 // arena and stay valid for the life of the memtable. Not safe to use while
 // another thread calls Add().
-class MemTable::Iterator {
+class MemTable::Iterator final : public sediment::Iterator {
  public:
   explicit Iterator(const MemTable* memtable) : it_(&memtable->table_) {}
 
-  bool Valid() const { return it_.Valid(); }
-  void SeekToFirst() { it_.SeekToFirst(); }
+  bool Valid() const override { return it_.Valid(); }
+  // Always OK: reading memory cannot fail.
+  const Status& status() const override { return status_; }
+  void SeekToFirst() override { it_.SeekToFirst(); }
+  // `target` is an encoded internal key of at most UINT32_MAX bytes.
+  void Seek(std::string_view target) override;
   // Requires: Valid().
-  void Next() { it_.Next(); }
+  void Next() override { it_.Next(); }
   // Requires: Valid().
-  std::string_view key() const;
+  std::string_view key() const override;
   // Requires: Valid().
-  std::string_view value() const;
+  std::string_view value() const override;
 
  private:
   Table::Iterator it_;
+  Status status_;
 };
 
 }  // namespace sediment
