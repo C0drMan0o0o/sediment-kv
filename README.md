@@ -68,4 +68,4 @@ CI runs the same steps on clang and gcc, plus an ASan + UBSan job and a clang-fo
 
 ## Design
 
-Design decisions and the alternatives that were rejected are recorded in [DESIGN.md](DESIGN.md), along with background reading on key-value storage engines. Lessons from the first release are in the [v0.1 retrospective](docs/retrospective-v0.1.md).
+Design decisions and the alternatives that were rejected are recorded in [DESIGN.md](DESIGN.md), along with background reading on key-value storage engines. Lessons from each release are in the [v0.1](docs/retrospective-v0.1.md) and [v0.2](docs/retrospective-v0.2.md) retrospectives.
