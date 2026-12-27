@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/c0drman0o0o/sediment-kv/actions/workflows/ci.yml/badge.svg)](https://github.com/c0drman0o0o/sediment-kv/actions/workflows/ci.yml)
 
-A persistent, crash-safe key-value store written in C++20, built on a log-structured merge-tree (LSM-tree): write-ahead log, memtable, SSTables and leveled compaction.
+A persistent, crash-safe key-value store written in C++20, built on a log-structured merge-tree (LSM-tree): write-ahead log, memtable and SSTables, with levelled compaction planned.
 
-> **Status: work in progress.** The storage building blocks exist and are tested on their own: a memtable, a write-ahead log with crash recovery, and SSTables that a memtable can be flushed to, looked up in and scanned in order. `DB::Open` creates and locks a database directory and replays its write-ahead logs; `Put` and `Delete` are logged before they are applied, and a full memtable is flushed to a level-0 SSTable, after which the logs it replaces are deleted. `Get` searches the memtable and then the SSTables, newest first, and `NewIterator` scans both in key order as a snapshot. A manifest format that records which files are live exists on its own; next up is using it in `DB::Open`.
+> **Status: work in progress.** The storage building blocks exist and are tested on their own: a memtable, a write-ahead log with crash recovery, and SSTables that a memtable can be flushed to, looked up in and scanned in order. `DB::Open` creates and locks a database directory and replays its write-ahead logs; `Put` and `Delete` are logged before they are applied, and a full memtable is flushed to a level-0 SSTable, after which the logs it replaces are deleted. `Get` searches the memtable and then the SSTables, newest first, and `NewIterator` scans both in key order as a snapshot. A manifest format that records which files are live exists on its own; next up is using it in `DB::Open`. There is no compaction yet, so level-0 tables only accumulate.
 
 ## Components
 
