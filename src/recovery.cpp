@@ -1,6 +1,5 @@
 #include "sediment/recovery.h"
 
-#include <cassert>
 #include <memory>
 #include <utility>
 
@@ -10,20 +9,6 @@
 namespace sediment {
 
 namespace {
-
-Status GetLengthPrefixed(std::string_view* input, std::string_view* result) {
-  uint32_t len = 0;
-  Status s = GetVarint32(input, &len);
-  if (!s.ok()) {
-    return s;
-  }
-  if (input->size() < len) {
-    return Status::Corruption("truncated log entry");
-  }
-  *result = input->substr(0, len);
-  input->remove_prefix(len);
-  return Status::OK();
-}
 
 Status DecodeLogEntry(std::string_view input, SequenceNumber* sequence,
                       ValueType* type, std::string_view* key,
@@ -62,14 +47,10 @@ Status DecodeLogEntry(std::string_view input, SequenceNumber* sequence,
 
 void EncodeLogEntry(std::string* dst, SequenceNumber sequence, ValueType type,
                     std::string_view key, std::string_view value) {
-  // Both lengths are stored as varint32; callers must reject longer input.
-  assert(key.size() <= UINT32_MAX && value.size() <= UINT32_MAX);
   PutFixed64(dst, sequence);
   dst->push_back(static_cast<char>(type));
-  PutVarint32(dst, static_cast<uint32_t>(key.size()));
-  dst->append(key);
-  PutVarint32(dst, static_cast<uint32_t>(value.size()));
-  dst->append(value);
+  PutLengthPrefixed(dst, key);
+  PutLengthPrefixed(dst, value);
 }
 
 Status RecoverFromLog(const std::string& path, MemTable* memtable,

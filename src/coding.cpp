@@ -1,6 +1,7 @@
 #include "sediment/coding.h"
 
 #include <array>
+#include <cassert>
 
 namespace sediment {
 
@@ -88,6 +89,12 @@ void PutVarint64(std::string* dst, uint64_t value) {
   dst->append(buf.data(), EncodeVarint64(buf.data(), value) - buf.data());
 }
 
+void PutLengthPrefixed(std::string* dst, std::string_view value) {
+  assert(value.size() <= UINT32_MAX);
+  PutVarint32(dst, static_cast<uint32_t>(value.size()));
+  dst->append(value);
+}
+
 int VarintLength(uint64_t value) {
   int len = 1;
   while (value >= kVarintContinue) {
@@ -129,6 +136,22 @@ Status GetVarint32(std::string_view* input, uint32_t* value) {
 
 Status GetVarint64(std::string_view* input, uint64_t* value) {
   return GetVarint(input, value, kMaxVarint64Bytes);
+}
+
+Status GetLengthPrefixed(std::string_view* input, std::string_view* value) {
+  std::string_view rest = *input;
+  uint32_t length = 0;
+  Status s = GetVarint32(&rest, &length);
+  if (!s.ok()) {
+    return s;
+  }
+  if (rest.size() < length) {
+    return Status::Corruption("truncated length-prefixed bytes");
+  }
+  *value = rest.substr(0, length);
+  rest.remove_prefix(length);
+  *input = rest;
+  return Status::OK();
 }
 
 }  // namespace sediment
