@@ -69,8 +69,10 @@ class DB {
   Status Write(ValueType type, std::string_view key, std::string_view value);
 
   // Start a new log, write the memtable to a new table, then delete the logs
-  // whose writes the table now holds. On failure the memtable and those logs
-  // are kept, so nothing acknowledged is lost.
+  // whose writes the table now holds. If the table cannot be written and
+  // opened, the memtable and those logs are kept. If only deleting a log fails,
+  // the table already holds its writes. Either way, no acknowledged write is
+  // lost.
   Status FlushMemTable();
 
   const Options options_;

@@ -36,19 +36,20 @@ Every fallible operation returns a `Status`: a code (`OK`, `NotFound`, `Corrupti
 - `Status` is `[[nodiscard]]`, so ignoring a returned error is a compile error under `-Werror`. For a storage engine, a dropped error is silent data loss.
 - The message is stored as a `std::string`, so a `Status` can safely outlive the buffers it was built from.
 - The success path is cheap: an OK `Status` holds an empty message.
+
 What each code means:
 
 | Code | Meaning | Example | Expected? |
 |------|---------|---------|-----------|
 | `OK` | The operation succeeded. | `Put` accepted and logged. | Yes |
-| `NotFound` | The key (or file) does not exist, or a tombstone hides it. | `Get` on a deleted key. | Yes, a normal lookup result |
+| `NotFound` | The key does not exist, or a tombstone hides it. | `Get` on a deleted key. | Yes, a normal lookup result |
 | `Corruption` | Stored bytes failed an integrity check. | Bad block CRC, bad magic number, truncated record. | No, but possible after a crash or disk fault |
 | `IOError` | The operating system refused an operation; the data may be fine. | `open`, `write` or `fsync` failed; disk full. | No |
-| `InvalidArgument` | The caller passed something the API forbids. | An option with a nonsensical value, such as a zero-byte block size. | No, it is a caller bug |
+| `InvalidArgument` | The caller passed something the API forbids. | A key or value too long to store, or an append to a closed file. | No, it is a caller bug |
 
 Rules for choosing a code:
 
-- `NotFound` is not an error of the engine. Callers branch on it, so never return it for anything but a missing key or file.
+- `NotFound` is not an error of the engine. Callers branch on it, so never return it for anything but a missing key. A missing file is `IOError`; otherwise a lost table could pass for an absent key.
 - `Corruption` and `IOError` are different failures. If the read succeeded and the bytes are wrong, it is `Corruption`; if the read itself failed, it is `IOError`. A reader must never hand back garbage in place of either.
 - A torn tail in the write-ahead log is not `Corruption`. Recovery stops at the first bad record and treats the rest as never acknowledged. Damage anywhere else in the log is `Corruption`, because skipping it would silently drop acknowledged writes.
 
@@ -88,7 +89,7 @@ varint32 internal_key_len | internal key | varint32 value_len | value
 
 - `Add(sequence, type, key, value)` inserts a new version. Adding the same `(key, sequence)` twice is a caller bug.
 - `Get(key, sequence, &value)` returns one of three results: `kFound` (value copied out), `kDeleted` (a tombstone is the newest visible version), `kNotFound` (no visible version in this memtable).
-- `kDeleted` and `kNotFound` must stay distinct. `kNotFound` means "ask the next, older source" (immutable memtable, then SSTables); `kDeleted` means "stop, the key is gone". Collapsing them would resurrect deleted keys.
+- `kDeleted` and `kNotFound` must stay distinct. `kNotFound` means "ask the next, older source" (the SSTables, newest first); `kDeleted` means "stop, the key is gone". Collapsing them would resurrect deleted keys.
 - `ApproximateMemoryUsage()` is the arena's total, including slack in partially filled blocks. It grows in 4 KB steps, which is fine for a flush threshold of megabytes.
 
 **Size limits.** Key and value lengths are stored as varint32 in memtable entries, WAL entries and SSTable blocks, so each must be under 4 GiB, and a memtable key must leave room for the 8-byte tag. `MemTable::Add`, `EncodeLogEntry` and `BlockBuilder::Add` cannot report an error, so they only `assert` this. In a release build, a longer key or value would have its length silently cut to 32 bits. `DB::Put` and `DB::Delete` therefore reject such input with `InvalidArgument` before it reaches them, as `wal::Writer::AddRecord` does for records over 4 GiB.
@@ -209,7 +210,7 @@ db/
 └── 000005.tmp    # table being flushed, renamed to 000005.sst once complete
 ```
 
-**File names.** Logs, tables, manifests and temporary files are named by a number, zero-padded to six digits, and an extension for the type (`sediment/filename.h`). Numbers past 999999 simply get more digits, so a plain listing sorts in creation order only up to there; code compares parsed numbers, not names. They share one counter, so a number names exactly one file. Until the manifest records the next number, `DB::Open` takes one past the highest number it finds in the directory. The new log therefore never truncates an existing file, which `NewWritableFile` would otherwise do. Files it does not recognise are left alone. If the highest number is already the largest a `uint64_t` holds, `DB::Open` fails with `Corruption` rather than wrap to 0.
+**File names.** Logs, tables, manifests and temporary files are named by a number, zero-padded to six digits, and an extension for the type (`sediment/filename.h`). Numbers past 999999 simply get more digits, so a plain listing sorts in creation order only up to there; code compares parsed numbers, not names. They share one counter, so no two logs, tables or manifests have the same number. A temporary file takes the number of the table or manifest it is written for. Until the manifest records the next number, `DB::Open` takes one past the highest number it finds in the directory. The new log therefore never truncates an existing file, which `NewWritableFile` would otherwise do. Files it does not recognise are left alone. If the highest number is already the largest a `uint64_t` holds, `DB::Open` fails with `Corruption` rather than wrap to 0.
 
 **Locking.** `DB::Open` takes an exclusive, non-blocking `flock(2)` on `LOCK` and holds it until the `DB` is destroyed; a second `DB::Open` on the same directory fails with `IOError` and creates nothing. The lock lives on the open file description, so it conflicts with every other open of the file, whether from another process or from the same one, and the kernel drops it when the process dies, so a crash never leaves a stale lock behind. LevelDB uses `fcntl(F_SETLK)` record locks instead. Those belong to the process, so a second open in the same process succeeds, and closing any descriptor for the file releases them. LevelDB keeps a table of the files it has locked to cover the first gap. With `flock` neither problem arises and no table is needed. The cost is that `flock` is unreliable on some network file systems, which Sediment does not support. The descriptor is opened with `O_CLOEXEC` so a program started by `exec` does not inherit the lock; a child created by `fork` alone shares it until the child closes it.
 
