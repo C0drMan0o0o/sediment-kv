@@ -26,6 +26,8 @@ void PutFixed32(std::string* dst, uint32_t value);
 void PutFixed64(std::string* dst, uint64_t value);
 void PutVarint32(std::string* dst, uint32_t value);
 void PutVarint64(std::string* dst, uint64_t value);
+// The length as a varint32, then the bytes. `value` must be shorter than 4 GiB.
+void PutLengthPrefixed(std::string* dst, std::string_view value);
 
 // Number of bytes the varint encoding of `value` occupies.
 int VarintLength(uint64_t value);
@@ -37,5 +39,7 @@ Status GetFixed32(std::string_view* input, uint32_t* value);
 Status GetFixed64(std::string_view* input, uint64_t* value);
 Status GetVarint32(std::string_view* input, uint32_t* value);
 Status GetVarint64(std::string_view* input, uint64_t* value);
+// The result views the bytes `*input` pointed at; nothing is copied.
+Status GetLengthPrefixed(std::string_view* input, std::string_view* value);
 
 }  // namespace sediment

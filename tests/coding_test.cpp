@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -203,6 +204,34 @@ TEST(Coding, VarintDecodeLeavesTrailingBytes) {
   ASSERT_TRUE(GetVarint32(&in, &v).ok());
   EXPECT_EQ(v, 300u);
   EXPECT_EQ(in, "tail");
+}
+
+TEST(Coding, LengthPrefixedRoundTrips) {
+  const std::vector<std::string> values = {"", "a", std::string("a\0b", 3),
+                                           std::string(300, 'x')};
+  std::string s;
+  for (const std::string& v : values) {
+    PutLengthPrefixed(&s, v);
+  }
+  std::string_view in = s;
+  for (const std::string& v : values) {
+    std::string_view got;
+    ASSERT_TRUE(GetLengthPrefixed(&in, &got).ok());
+    EXPECT_EQ(got, v);
+  }
+  EXPECT_TRUE(in.empty());
+}
+
+TEST(Coding, LengthPrefixedTruncatedInputIsCorruptionAndUnchanged) {
+  std::string s;
+  PutLengthPrefixed(&s, std::string(200, 'x'));
+  for (size_t len = 0; len < s.size(); ++len) {
+    std::string_view in = std::string_view(s).substr(0, len);
+    std::string_view got = "before";
+    EXPECT_TRUE(GetLengthPrefixed(&in, &got).IsCorruption());
+    EXPECT_EQ(got, "before");
+    EXPECT_EQ(in.size(), len);
+  }
 }
 
 }  // namespace

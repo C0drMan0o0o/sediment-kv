@@ -15,6 +15,7 @@ Decisions are recorded here as they are made, with the alternatives that were re
 | Ordered scans | Heap merge over every source, filtered by sequence number | Linear search for the smallest source at each step | See [Range scans](#range-scans) |
 | Iterator lifetime | Snapshot that shares ownership of the memtable and tables | Any write invalidates iterators | See [Range scans](#range-scans) |
 | Memtable flush | In the write that fills the memtable | A background thread with an immutable memtable | See [Flush](#flush) |
+| Version edit format | Tagged binary fields | Fixed layout, JSON or text | See [Version edits](#version-edits) |
 
 ## Byte views
 
@@ -271,6 +272,29 @@ A flush is the harder case, because it replaces the memtable. The `DB` and its i
 **Cost.** Positioning reads one data block from every table, and each open iterator holds one block per table in memory. Old versions and tombstones are read and skipped, so a scan costs in proportion to the entries stored rather than the entries returned, until compaction removes them.
 
 **Testing.** `db_oracle_test.cpp` runs random puts, deletes, gets, seeks and scans against a `DB` and a `std::map` side by side, with reopens at random points and a snapshot iterator held across writes and flushes. It runs ten fixed seeds of 200,000 operations each, and any difference fails the test.
+
+## Version edits
+
+A `VersionEdit` (`sediment/version_edit.h`) describes one change to the set of live tables: the files added and deleted, the last sequence number and the next file number. The manifest will be a log of these edits, and replaying them will rebuild the file set on open. So far only the edit and its encoding exist; nothing writes one yet.
+
+An edit is encoded as a sequence of fields, each a varint32 tag followed by its contents:
+
+| Tag | Field | Contents |
+|-----|-------|----------|
+| 1 | Last sequence | varint64 |
+| 2 | Next file number | varint64 |
+| 3 | Deleted file | varint32 level, varint64 number |
+| 4 | Added file | varint32 level, varint64 number, varint64 file size, smallest key, largest key |
+
+Keys are encoded internal keys, each preceded by its length as a varint32.
+
+**Why tags.** Most edits set only some of the fields, and a flush and a compaction set different ones. Tags let an edit leave a field out, which is not the same as setting it to 0, and let a later version add a field without changing how existing manifests are read. A fixed layout would need a presence flag for each field anyway. JSON or text would be easier to read by eye but would need escaping, since keys are arbitrary bytes.
+
+**Decoding is strict.** Every field is checked before the edit is accepted: an unknown tag, a repeated single-value field, a level outside 0 to 6, a sequence number above the 56-bit limit, a malformed internal key or a smallest key after the largest key is `Corruption`, and the caller's edit is left unchanged. A wrong file list can lose data or bring deleted keys back, so failing the open is better than guessing. Unknown tags are not skipped because an older version cannot tell whether the field it does not know matters.
+
+**No checksum.** An edit cannot detect every damaged byte, nor being cut off exactly between two fields. The log record that holds it has a length and a CRC32C, which cover both.
+
+**Order within an edit.** Deletions apply before additions, so one edit can move a file to another level by deleting it from the old level and adding it to the new one.
 
 ## Resources
 
