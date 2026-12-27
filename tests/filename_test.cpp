@@ -12,7 +12,9 @@ TEST(FileNameTest, NamesAreZeroPaddedToSixDigits) {
   EXPECT_EQ(TableFileName("db", 45), "db/000045.sst");
   EXPECT_EQ(TableFileName("db", 1234567), "db/1234567.sst");
   EXPECT_EQ(TempFileName("db", 7), "db/000007.tmp");
+  EXPECT_EQ(ManifestFileName("db", 8), "db/000008.manifest");
   EXPECT_EQ(LockFileName("/tmp/db"), "/tmp/db/LOCK");
+  EXPECT_EQ(CurrentFileName("/tmp/db"), "/tmp/db/CURRENT");
 }
 
 TEST(FileNameTest, ParseRoundTripsGeneratedNames) {
@@ -29,14 +31,18 @@ TEST(FileNameTest, ParseRoundTripsGeneratedNames) {
     ASSERT_TRUE(ParseFileName(TempFileName(".", n).substr(2), &number, &type));
     EXPECT_EQ(number, n);
     EXPECT_EQ(type, FileType::kTemp);
+    ASSERT_TRUE(
+        ParseFileName(ManifestFileName(".", n).substr(2), &number, &type));
+    EXPECT_EQ(number, n);
+    EXPECT_EQ(type, FileType::kManifest);
   }
 }
 
 TEST(FileNameTest, ParseRejectsOtherNames) {
   for (const char* name :
-       {"LOCK", "", ".wal", "x00001.wal", "000001.wal.tmp", "000001.log",
-        "-00001.sst", ".tmp", "000001.sst.tmp", "000001",
-        "18446744073709551616.wal" /* UINT64_MAX+1 */}) {
+       {"LOCK", "CURRENT", ".manifest", "", ".wal", "x00001.wal",
+        "000001.wal.tmp", "000001.log", "-00001.sst", ".tmp", "000001.sst.tmp",
+        "000001", "18446744073709551616.wal" /* UINT64_MAX+1 */}) {
     uint64_t number = 7;
     FileType type = FileType::kTable;
     EXPECT_FALSE(ParseFileName(name, &number, &type)) << name;

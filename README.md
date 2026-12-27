@@ -4,7 +4,7 @@
 
 A persistent, crash-safe key-value store written in C++20, built on a log-structured merge-tree (LSM-tree): write-ahead log, memtable, SSTables and leveled compaction.
 
-> **Status: work in progress.** The storage building blocks exist and are tested on their own: a memtable, a write-ahead log with crash recovery, and SSTables that a memtable can be flushed to, looked up in and scanned in order. `DB::Open` creates and locks a database directory and replays its write-ahead logs; `Put` and `Delete` are logged before they are applied, and a full memtable is flushed to a level-0 SSTable, after which the logs it replaces are deleted. `Get` searches the memtable and then the SSTables, newest first, and `NewIterator` scans both in key order as a snapshot. Next up: a manifest that records which files are live.
+> **Status: work in progress.** The storage building blocks exist and are tested on their own: a memtable, a write-ahead log with crash recovery, and SSTables that a memtable can be flushed to, looked up in and scanned in order. `DB::Open` creates and locks a database directory and replays its write-ahead logs; `Put` and `Delete` are logged before they are applied, and a full memtable is flushed to a level-0 SSTable, after which the logs it replaces are deleted. `Get` searches the memtable and then the SSTables, newest first, and `NewIterator` scans both in key order as a snapshot. A manifest format that records which files are live exists on its own; next up is using it in `DB::Open`.
 
 ## Components
 
@@ -23,7 +23,9 @@ A persistent, crash-safe key-value store written in C++20, built on a log-struct
 | Blocks | `block_builder.h`, `block_reader.h` | Sorted key/value blocks with prefix compression, restart points and a CRC |
 | SSTables | `table_builder.h`, `table_reader.h` | Table files of data blocks, an index block and a footer; a memtable flushes to one, and lookups find the newest visible version of a user key |
 | Iterators | `iterator.h`, `merging_iterator.h`, `db_iterator.h` | Common iterator interface, a merge of several sorted sources, and the user-facing scan that hides old versions and tombstones |
-| File names | `filename.h` | Numbered `.wal` and `.sst` names in a database directory |
+| Version edits | `version_edit.h` | One change to the set of live tables, with a binary encoding |
+| Manifest | `manifest.h` | Synced log of version edits, and the `CURRENT` file that names the one in use |
+| File names | `filename.h` | Numbered `.wal`, `.sst` and `.manifest` names in a database directory |
 | Database | `db.h`, `options.h` | `DB::Open` creates, locks and syncs the database directory and replays its write-ahead logs; `Put`, `Delete`, `Get` and `NewIterator`, with an optional sync on every write |
 
 ## Requirements

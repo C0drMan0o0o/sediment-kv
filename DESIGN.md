@@ -16,6 +16,7 @@ Decisions are recorded here as they are made, with the alternatives that were re
 | Iterator lifetime | Snapshot that shares ownership of the memtable and tables | Any write invalidates iterators | See [Range scans](#range-scans) |
 | Memtable flush | In the write that fills the memtable | A background thread with an immutable memtable | See [Flush](#flush) |
 | Version edit format | Tagged binary fields | Fixed layout, JSON or text | See [Version edits](#version-edits) |
+| Manifest | Log of edits in the WAL's framing, named by `CURRENT` | Rewrite the whole file list on every change | See [Manifest](#manifest) |
 
 ## Byte views
 
@@ -102,7 +103,7 @@ varint32 internal_key_len | internal key | varint32 value_len | value
 
 The fallback uses a denylist of real failures rather than an allowlist of "unsupported" codes. A rejected `F_FULLFSYNC` does not always report the same code (`/dev/null` gives `ENODEV`, not `ENOTSUP`), and an unrecognised code on an allowlist would make `Sync()` fail on a file system where `fsync` works. LevelDB and SQLite fall back on any failure; the denylist keeps that tolerance but stops masking errors that mean lost data. On Linux, `fsync(2)` already waits for the device to report the data durable, so it is used directly.
 
-**Directory entries.** `Sync()` makes a file's contents durable but not its name: the entry in the parent directory is separate metadata, and a crash can lose it, leaving a synced file that no longer exists. `SyncDir(path)` opens the directory and syncs it with the same `F_FULLFSYNC`/`fsync` logic as files. Anything that creates or renames a file and then relies on it surviving a crash must call it. `WriteMemTableToTable` does so after closing the new table, `DB::Open` after creating the database directory and its WAL (see [Database directory](#database-directory)), and a flush after starting a new WAL and after renaming its table into place (see [Flush](#flush)). The manifest and the `CURRENT` file's atomic rename will need the same.
+**Directory entries.** `Sync()` makes a file's contents durable but not its name: the entry in the parent directory is separate metadata, and a crash can lose it, leaving a synced file that no longer exists. `SyncDir(path)` opens the directory and syncs it with the same `F_FULLFSYNC`/`fsync` logic as files. Anything that creates or renames a file and then relies on it surviving a crash must call it. `WriteMemTableToTable` does so after closing the new table, `DB::Open` after creating the database directory and its WAL (see [Database directory](#database-directory)), and a flush after starting a new WAL and after renaming its table into place (see [Flush](#flush)). `ManifestWriter::Create` does so after creating a manifest and again after renaming `CURRENT` into place (see [Manifest](#manifest)).
 
 ## Write-ahead log
 
@@ -216,7 +217,7 @@ db/
 
 **Replay on open.** `DB::Open` replays every WAL in the directory into a fresh memtable, in file-number order, before it creates the new log. Logs are numbered in creation order and each holds a run of sequence numbers higher than every earlier log's, so replaying them in order rebuilds the memtable exactly, and the next write continues one past the highest sequence found in any log or table. Entries that a table already holds are skipped (see [Read path](#read-path)). A torn tail on any log is dropped, as in [Recovery](#recovery); any other damage fails the open with `Corruption` rather than silently losing the writes after it, and no new log is created. Replayed logs are kept: until the memtable is flushed to a table they are its only durable copy, so each reopen replays them all again.
 
-**Tables on open.** Until the manifest exists, the directory listing is the only record of which tables exist. Before replaying the logs, `DB::Open` deletes any `.tmp` file, which is a flush that did not finish (see [Flush](#flush)), then opens every `.sst` file and reads it in full. It needs each table's highest sequence number: a flush deletes the logs it replaces, so the newest sequence number may survive only in a table. That happens if the process dies after a flush but before the write that triggered it reaches the new log. Starting again from the logs alone would then reuse sequence numbers already in a table, giving a new write the same internal key as an older one. Reading every table also checks every block's CRC, so a damaged table fails the open with `Corruption`. This costs a full read of the database on each open; the manifest will record the last sequence number and replace the scan.
+**Tables on open.** Until the manifest exists, the directory listing is the only record of which tables exist. Before replaying the logs, `DB::Open` deletes any `.tmp` file, which is a flush (see [Flush](#flush)) or a change of `CURRENT` (see [Manifest](#manifest)) that did not finish, then opens every `.sst` file and reads it in full. It needs each table's highest sequence number: a flush deletes the logs it replaces, so the newest sequence number may survive only in a table. That happens if the process dies after a flush but before the write that triggered it reaches the new log. Starting again from the logs alone would then reuse sequence numbers already in a table, giving a new write the same internal key as an older one. Reading every table also checks every block's CRC, so a damaged table fails the open with `Corruption`. This costs a full read of the database on each open; the manifest will record the last sequence number and replace the scan.
 
 **Write path.** `Put` and `Delete` are one `Write(type, key, value)`: check the key and value sizes, take the next sequence number, append the entry to the WAL, then add it to the memtable. The log comes first so the memtable never holds a write the log could lose. If the append or its sync fails, the memtable is left alone, the sequence number is not used, and every later write fails with the same error (see [Write-ahead log](#write-ahead-log)). The `DB` keeps that error itself, so a flush cannot start a fresh log behind a damaged one. The entry may still have reached the log, though, so a write that returned an error can reappear after a reopen: an error means the outcome is unknown, not that the write did not happen.
 
@@ -275,7 +276,7 @@ A flush is the harder case, because it replaces the memtable. The `DB` and its i
 
 ## Version edits
 
-A `VersionEdit` (`sediment/version_edit.h`) describes one change to the set of live tables: the files added and deleted, the last sequence number and the next file number. The manifest will be a log of these edits, and replaying them will rebuild the file set on open. So far only the edit and its encoding exist; nothing writes one yet.
+A `VersionEdit` (`sediment/version_edit.h`) describes one change to the set of live tables: the files added and deleted, the last sequence number and the next file number. The [manifest](#manifest) is a log of these edits, and replaying them rebuilds the file set.
 
 An edit is encoded as a sequence of fields, each a varint32 tag followed by its contents:
 
@@ -295,6 +296,36 @@ Keys are encoded internal keys, each preceded by its length as a varint32.
 **No checksum.** An edit cannot detect every damaged byte, nor being cut off exactly between two fields. The log record that holds it has a length and a CRC32C, which cover both.
 
 **Order within an edit.** Deletions apply before additions, so one edit can move a file to another level by deleting it from the old level and adding it to the new one.
+
+## Manifest
+
+The manifest (`sediment/manifest.h`) records which tables are live. It is a log of version edits in the same framing as the write-ahead log, one edit per record, written and read with `wal::Writer` and `wal::Reader`. So far it is a component on its own: `DB` neither writes nor reads one yet.
+
+```
+db/
+├── CURRENT            # "000006.manifest\n"
+└── 000006.manifest    # [snapshot edit] [edit] [edit] ...
+```
+
+The first edit is a snapshot: every live table and both counters at the time the manifest was created. Each later edit is one change, so a flush or a compaction costs one small synced append, however many tables there are. Rewriting the whole list each time would need no replay, but would cost more with every table added. Manifests take their numbers from the same counter as logs and tables.
+
+**Why `CURRENT`.** A manifest cannot be appended to after a reopen: `wal::Writer` needs a fresh file, and a torn tail would sit in front of anything added after it. A new manifest is started instead, and `CURRENT` says which one is in use. Taking the highest-numbered manifest would not do, since a crash can leave a new one incomplete.
+
+**Switching manifests.** `ManifestWriter::Create` makes a new manifest current in this order:
+
+1. Write the snapshot to the new manifest and sync it.
+2. Sync the directory, so the manifest's name is durable.
+3. Write the manifest's name to a temporary file (`000006.tmp`) and sync it.
+4. Rename the temporary file to `CURRENT`.
+5. Sync the directory again, so the rename is durable.
+
+A rename is atomic, so `CURRENT` always names either the old manifest or the new one, and whichever it names is complete. Without step 2, a crash could keep the rename but lose the manifest it refers to. Without step 5, it could bring the old `CURRENT` back after the old manifest, or tables only it lists, had been deleted. If a step fails, `CURRENT` may name either manifest, so neither may be deleted before a reopen.
+
+**Every append is synced**, whatever `Options::sync_writes` says. An edit allows files to be deleted: the logs a flush replaces, or the tables a compaction merged. If the edit could be lost after that, the data would be lost with it. As with the write-ahead log, a failed append is sticky and leaves the outcome unknown until a reopen.
+
+**Reading.** `ReadCurrentFile` accepts only a manifest name followed by a newline. `ReadManifest` returns every edit in order. A final edit torn by a crash is dropped, since its append never returned and nothing was deleted because of it. Other damage, or an intact record that does not decode, is `Corruption`. So is a manifest with no intact first edit: the snapshot is synced before `CURRENT` names the manifest, so a crash cannot lose it, and treating it as an empty database would discard every table.
+
+**What it cannot detect.** Some later damage looks exactly like a torn tail (see [Write-ahead log](#write-ahead-log)), and would silently drop acknowledged edits: any damage to the last record, which fails its checksum with nothing after it, and a flipped length field that makes an earlier frame run past the end of the file. `CURRENT` has no checksum, so damage that turns one manifest number into another is noticed only if no manifest has that number.
 
 ## Resources
 

@@ -15,17 +15,23 @@ enum class FileType : uint8_t {
   // A file being written, renamed into place once complete: 000046.tmp. One
   // found on open was left by a crash and is deleted.
   kTemp,
+  // A log of changes to the set of live tables: 000047.manifest.
+  kManifest,
 };
 
 std::string WalFileName(const std::string& dbname, uint64_t number);
 std::string TableFileName(const std::string& dbname, uint64_t number);
 std::string TempFileName(const std::string& dbname, uint64_t number);
+std::string ManifestFileName(const std::string& dbname, uint64_t number);
 
 // The file DB::Open locks so that only one handle uses the directory.
 std::string LockFileName(const std::string& dbname);
 
+// The file that names the manifest in use.
+std::string CurrentFileName(const std::string& dbname);
+
 // Parse a numbered file name (without its directory), such as "000123.wal".
-// Returns false for any other name, including LOCK.
+// Returns false for any other name, including LOCK and CURRENT.
 bool ParseFileName(std::string_view name, uint64_t* number, FileType* type);
 
 }  // namespace sediment

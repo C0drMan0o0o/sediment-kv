@@ -70,6 +70,8 @@ Status ScanDir(const std::string& dir, DirContents* contents) {
       case FileType::kTemp:
         contents->temps.push_back(file_number);
         break;
+      case FileType::kManifest:
+        break;  // Not read yet, but its number must not be reused.
     }
   }
   if (max_number == std::numeric_limits<uint64_t>::max()) {
@@ -199,8 +201,9 @@ Status DB::Open(const Options& options, const std::string& path,
   // by the new log.
   DirContents contents;
   s = ScanDir(path, &contents);
-  // A temporary file is a table whose flush did not finish. Its writes are
-  // still in the logs, which are only deleted once the table is in place.
+  // A temporary file is a table whose flush did not finish, or a CURRENT that
+  // was never renamed into place. A table's writes are still in the logs, which
+  // are only deleted once the table is in place.
   for (const uint64_t number : contents.temps) {
     if (s.ok()) {
       s = RemoveFile(TempFileName(path, number));

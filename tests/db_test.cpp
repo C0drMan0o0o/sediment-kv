@@ -187,6 +187,16 @@ TEST_F(DBTest, NewWalIsNumberedPastExistingFiles) {
             info.file_size);
 }
 
+TEST_F(DBTest, NewWalIsNumberedPastAManifest) {
+  std::filesystem::create_directory(path_);
+  std::ofstream(ManifestFileName(path_, 7)) << "manifest";
+
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
+  EXPECT_EQ(Children(), (std::vector<std::string>{"000007.manifest",
+                                                  "000008.wal", "LOCK"}));
+}
+
 TEST_F(DBTest, OpenFailsRatherThanWrapTheFileNumber) {
   std::filesystem::create_directory(path_);
   std::ofstream(WalFileName(path_, UINT64_MAX)) << "log";
