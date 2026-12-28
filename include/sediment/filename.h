@@ -17,12 +17,16 @@ enum class FileType : uint8_t {
   kTemp,
   // A log of changes to the set of live tables: 000047.manifest.
   kManifest,
+  // A table that DB::Open found missing from a manifest whose end was damaged,
+  // renamed so that it is kept: 000048.orphan. See DESIGN.md.
+  kOrphan,
 };
 
 std::string WalFileName(const std::string& dbname, uint64_t number);
 std::string TableFileName(const std::string& dbname, uint64_t number);
 std::string TempFileName(const std::string& dbname, uint64_t number);
 std::string ManifestFileName(const std::string& dbname, uint64_t number);
+std::string OrphanFileName(const std::string& dbname, uint64_t number);
 
 // The file DB::Open locks so that only one handle uses the directory.
 std::string LockFileName(const std::string& dbname);

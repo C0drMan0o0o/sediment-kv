@@ -32,7 +32,7 @@ endif()
 add_library(sediment_warnings INTERFACE)
 target_compile_options(sediment_warnings INTERFACE -Wall -Wextra -Wpedantic -Werror)
 
-add_library(sediment STATIC src/status.cpp src/coding.cpp src/arena.cpp src/internal_key.cpp src/memtable.cpp src/crc32c.cpp src/file.cpp src/wal.cpp src/recovery.cpp src/block_builder.cpp src/block_reader.cpp src/table_builder.cpp src/table_reader.cpp src/filename.cpp src/merging_iterator.cpp src/db_iterator.cpp src/db.cpp src/version_edit.cpp src/manifest.cpp)
+add_library(sediment STATIC src/status.cpp src/coding.cpp src/arena.cpp src/internal_key.cpp src/memtable.cpp src/crc32c.cpp src/file.cpp src/wal.cpp src/recovery.cpp src/block_builder.cpp src/block_reader.cpp src/table_builder.cpp src/table_reader.cpp src/filename.cpp src/merging_iterator.cpp src/db_iterator.cpp src/db.cpp src/version_edit.cpp src/manifest.cpp src/version_set.cpp)
 target_include_directories(sediment PUBLIC include)
 target_link_libraries(sediment PRIVATE sediment_warnings)
 
