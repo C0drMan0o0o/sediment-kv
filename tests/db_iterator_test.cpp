@@ -241,9 +241,9 @@ TEST_F(DBIteratorTest, DamagedTableStopsTheScanWithCorruption) {
   Put("k", "old");
   Put("k", "new");
   Put("z", "x");
-  // Tables 3 and 5 hold "old" and "new". Damage the newer one in place.
+  // Tables 4 and 6 hold "old" and "new". Damage the newer one in place.
   {
-    std::fstream f(TableFileName(path_, 5),
+    std::fstream f(TableFileName(path_, 6),
                    std::ios::in | std::ios::out | std::ios::binary);
     f.seekp(0);
     f.put('\xff');

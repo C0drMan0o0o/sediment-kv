@@ -13,6 +13,7 @@
 #include "sediment/options.h"
 #include "sediment/status.h"
 #include "sediment/table_reader.h"
+#include "sediment/version_set.h"
 #include "sediment/wal.h"
 
 namespace sediment {
@@ -22,10 +23,13 @@ namespace sediment {
 class DB {
  public:
   // Open the database in directory `path`, creating the directory (but not its
-  // parents) if it is missing. Replays every existing write-ahead log, oldest
-  // first, then starts a new one. Fails with IOError if another DB holds the
-  // directory, and with Corruption if a log is damaged anywhere but its tail
-  // or a table is damaged anywhere. On failure `*db` is null.
+  // parents) if it is missing. Loads the set of live tables from the manifest,
+  // replays every existing write-ahead log, oldest first, then starts a new
+  // manifest and log and deletes any table that is not live. Fails with IOError
+  // if another DB holds the directory, and with Corruption if the manifest or a
+  // log is damaged anywhere but its tail, a live table is missing or has a
+  // damaged footer or index, or there are logs or tables but no CURRENT file.
+  // Damage elsewhere in a table is reported by reads. On failure `*db` is null.
   static Status Open(const Options& options, const std::string& path,
                      std::unique_ptr<DB>* db);
 
@@ -61,37 +65,39 @@ class DB {
 
  private:
   DB(const Options& options, std::string dbname, std::unique_ptr<FileLock> lock,
-     std::vector<uint64_t> logs, std::unique_ptr<wal::Writer> log,
-     std::shared_ptr<MemTable> mem,
+     VersionSet versions, std::vector<uint64_t> logs,
+     std::unique_ptr<wal::Writer> log, std::shared_ptr<MemTable> mem,
      std::vector<std::shared_ptr<const Table>> tables,
      SequenceNumber last_sequence, uint64_t next_file_number);
 
   Status Write(ValueType type, std::string_view key, std::string_view value);
 
-  // Start a new log, write the memtable to a new table, then delete the logs
-  // whose writes the table now holds. If the table cannot be written and
-  // opened, the memtable and those logs are kept. If only deleting a log fails,
-  // the table already holds its writes. Either way, no acknowledged write is
-  // lost.
+  // Start a new log, write the memtable to a new table, record it in the
+  // manifest, then delete the logs whose writes the table now holds. If the
+  // table cannot be written, opened and recorded, the memtable and those logs
+  // are kept. If only deleting a log fails, the table already holds its writes.
+  // Either way, no acknowledged write is lost.
   Status FlushMemTable();
 
   const Options options_;
   const std::string dbname_;
   // Declared before the log so it is released after the log is closed.
   std::unique_ptr<FileLock> lock_;
+  VersionSet versions_;
   // Numbers of the logs whose writes are not yet in a table, oldest first.
   // The last one is log_'s.
   std::vector<uint64_t> logs_;
   std::unique_ptr<wal::Writer> log_;
   // Shared with iterators, which may outlast the flush that replaces it.
   std::shared_ptr<MemTable> mem_;
-  // Every level-0 table, oldest first. Each holds only writes newer than those
-  // in the tables before it and older than those in mem_, so the first version
-  // of a key found searching from the newest end is its newest version.
+  // Every table in versions_, oldest writes first: level 0 comes last, in file
+  // number order. For any key, each table's versions are newer than those in
+  // the tables before it and older than those in mem_, so the first version
+  // found searching from the newest end is the newest.
   std::vector<std::shared_ptr<const Table>> tables_;
   // Sequence number of the newest write, 0 before the first.
   SequenceNumber last_sequence_;
-  // Number for the next new log or table; 0 once the numbers are exhausted.
+  // Number for the next new log or table.
   uint64_t next_file_number_;
   // The first failed log write or flush, returned by every later write.
   Status error_;

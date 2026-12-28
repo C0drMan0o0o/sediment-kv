@@ -16,12 +16,21 @@
 #include "sediment/recovery.h"
 #include "sediment/table_builder.h"
 #include "sediment/table_reader.h"
+#include "sediment/version_edit.h"
+#include "sediment/version_set.h"
 
 namespace sediment {
 namespace {
 
 // Lengths are stored as varint32; see EncodeLogEntry and MemTable::Add.
 constexpr size_t kMaxValueSize = UINT32_MAX;
+
+// Whether fewer than two file numbers are left, given the next one. Opening a
+// database and flushing a memtable each take two. Checking first means that
+// numbers never wrap to 0, which could name an existing file.
+bool FileNumbersExhausted(uint64_t next_number) {
+  return next_number > std::numeric_limits<uint64_t>::max() - 2;
+}
 
 // The directory containing `path`: "." for a bare name, "/" for a top-level
 // one. Trailing slashes on `path` are ignored.
@@ -41,8 +50,9 @@ struct DirContents {
   std::vector<uint64_t> logs;
   std::vector<uint64_t> tables;
   std::vector<uint64_t> temps;
-  // The number for the next new file: one past every numbered file, so that
-  // no existing file is overwritten.
+  std::vector<uint64_t> manifests;
+  bool has_current = false;
+  // One past every numbered file, so that no existing file is overwritten.
   uint64_t next_number = 0;
 };
 
@@ -53,7 +63,12 @@ Status ScanDir(const std::string& dir, DirContents* contents) {
     return s;
   }
   uint64_t max_number = 0;
+  const std::string current = CurrentFileName("").substr(1);  // drop the slash
   for (const std::string& name : children) {
+    if (name == current) {
+      contents->has_current = true;
+      continue;
+    }
     uint64_t file_number = 0;
     FileType type{};
     if (!ParseFileName(name, &file_number, &type)) {
@@ -71,7 +86,8 @@ Status ScanDir(const std::string& dir, DirContents* contents) {
         contents->temps.push_back(file_number);
         break;
       case FileType::kManifest:
-        break;  // Not read yet, but its number must not be reused.
+        contents->manifests.push_back(file_number);
+        break;
     }
   }
   if (max_number == std::numeric_limits<uint64_t>::max()) {
@@ -81,6 +97,7 @@ Status ScanDir(const std::string& dir, DirContents* contents) {
   std::ranges::sort(contents->logs);
   std::ranges::sort(contents->tables);
   std::ranges::sort(contents->temps);
+  std::ranges::sort(contents->manifests);
   contents->next_number = max_number + 1;
   return Status::OK();
 }
@@ -106,39 +123,84 @@ Status ReplayLogs(const std::string& dir, const std::vector<uint64_t>& logs,
   return Status::OK();
 }
 
-Status OpenTable(const std::string& path, std::unique_ptr<Table>* table) {
-  uint64_t size = 0;
-  std::unique_ptr<RandomAccessFile> file;
-  Status s = GetFileSize(path, &size);
+Status OpenTable(const std::string& dbname, const FileMetadata& file,
+                 std::unique_ptr<Table>* table) {
+  std::unique_ptr<RandomAccessFile> contents;
+  Status s = NewRandomAccessFile(TableFileName(dbname, file.number), &contents);
   if (s.ok()) {
-    s = NewRandomAccessFile(path, &file);
-  }
-  if (s.ok()) {
-    s = Table::Open(std::move(file), size, CompareInternalKeys, table);
+    s = Table::Open(std::move(contents), file.file_size, CompareInternalKeys,
+                    table);
   }
   return s;
 }
 
-// Raise `*last_sequence` to the highest sequence number in `table`. Reads the
-// whole table, so a damaged block anywhere is Corruption.
-Status ScanTableSequences(const Table& table, SequenceNumber* last_sequence) {
-  Table::Iterator it = table.NewIterator();
-  for (it.SeekToFirst(); it.Valid(); it.Next()) {
-    ParsedInternalKey key;
-    Status s = ParseInternalKey(it.key(), &key);
+// Load the set of live tables from the manifest in `dir`, or leave `*versions`
+// empty if the directory holds no database yet.
+Status RecoverVersions(const std::string& dir, const DirContents& contents,
+                       VersionSet* versions) {
+  if (contents.has_current) {
+    return versions->Recover();
+  }
+  // DB::Open creates CURRENT before the first log, so a crash cannot leave a
+  // log or table without it. The files are of no use without knowing which are
+  // live, but treating the database as new would delete them.
+  if (!contents.logs.empty() || !contents.tables.empty()) {
+    return Status::Corruption(dir + ": has logs or tables but no CURRENT file");
+  }
+  return Status::OK();
+}
+
+// Open every live table, in the order DB::tables_ needs: deeper levels hold
+// older writes, and level 0 is in the order it was flushed.
+Status OpenLiveTables(const std::string& dir, const DirContents& contents,
+                      const VersionSet& versions,
+                      std::vector<std::shared_ptr<const Table>>* tables) {
+  for (uint32_t level = kNumLevels; level-- > 0;) {
+    for (const auto& [number, file] : versions.files(level)) {
+      if (!std::ranges::binary_search(contents.tables, number)) {
+        return Status::Corruption(TableFileName(dir, number) +
+                                  ": in the manifest but missing");
+      }
+      std::unique_ptr<Table> table;
+      Status s = OpenTable(dir, file, &table);
+      if (!s.ok()) {
+        return s;
+      }
+      tables->push_back(std::move(table));
+    }
+  }
+  return Status::OK();
+}
+
+// Delete the files in `contents` that no manifest refers to: temporary files
+// and tables that are not live. Either was left by a flush or a change of
+// CURRENT that did not finish.
+Status RemoveStrayFiles(const std::string& dir, const DirContents& contents,
+                        const VersionSet& versions) {
+  for (const uint64_t number : contents.temps) {
+    Status s = RemoveFile(TempFileName(dir, number));
     if (!s.ok()) {
       return s;
     }
-    *last_sequence = std::max(*last_sequence, key.sequence);
   }
-  return it.status();
+  for (const uint64_t number : contents.tables) {
+    if (versions.IsLive(number)) {
+      continue;
+    }
+    Status s = RemoveFile(TableFileName(dir, number));
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return Status::OK();
 }
 
-// Write `mem` to the table numbered `number`. It is written under a temporary
-// name and renamed into place once synced, so a .sst file is always complete.
-// On failure the temporary file may be left behind for DB::Open to delete.
+// Write `mem` to the table numbered `number` and describe it in `*file`. It is
+// written under a temporary name and renamed into place once synced, so a .sst
+// file is always complete. On failure the temporary file may be left behind for
+// DB::Open to delete.
 Status WriteLevel0Table(const MemTable& mem, const std::string& dbname,
-                        uint64_t number) {
+                        uint64_t number, FileMetadata* file) {
   const std::string temp = TempFileName(dbname, number);
   TableInfo info;
   Status s = WriteMemTableToTable(mem, TableBuilderOptions(), temp, &info);
@@ -147,6 +209,12 @@ Status WriteLevel0Table(const MemTable& mem, const std::string& dbname,
   }
   if (s.ok()) {
     s = SyncDir(dbname);
+  }
+  if (s.ok()) {
+    *file = {.number = number,
+             .file_size = info.file_size,
+             .smallest_key = std::move(info.smallest_key),
+             .largest_key = std::move(info.largest_key)};
   }
   return s;
 }
@@ -160,13 +228,15 @@ bool IsEmpty(const MemTable& mem) {
 }  // namespace
 
 DB::DB(const Options& options, std::string dbname,
-       std::unique_ptr<FileLock> lock, std::vector<uint64_t> logs,
-       std::unique_ptr<wal::Writer> log, std::shared_ptr<MemTable> mem,
+       std::unique_ptr<FileLock> lock, VersionSet versions,
+       std::vector<uint64_t> logs, std::unique_ptr<wal::Writer> log,
+       std::shared_ptr<MemTable> mem,
        std::vector<std::shared_ptr<const Table>> tables,
        SequenceNumber last_sequence, uint64_t next_file_number)
     : options_(options),
       dbname_(std::move(dbname)),
       lock_(std::move(lock)),
+      versions_(std::move(versions)),
       logs_(std::move(logs)),
       log_(std::move(log)),
       mem_(std::move(mem)),
@@ -196,42 +266,45 @@ Status DB::Open(const Options& options, const std::string& path,
     return s;
   }
 
-  // Replayed logs are kept: until the memtable is flushed to a table they hold
-  // its only durable copy. Numbering past them keeps them from being truncated
-  // by the new log.
   DirContents contents;
   s = ScanDir(path, &contents);
-  // A temporary file is a table whose flush did not finish, or a CURRENT that
-  // was never renamed into place. A table's writes are still in the logs, which
-  // are only deleted once the table is in place.
-  for (const uint64_t number : contents.temps) {
-    if (s.ok()) {
-      s = RemoveFile(TempFileName(path, number));
-    }
+  VersionSet versions(path);
+  if (s.ok()) {
+    s = RecoverVersions(path, contents, &versions);
   }
-  // A flush deletes the logs it replaces, so the newest sequence number may
-  // survive only in a table. Reusing it would give a new write the internal
-  // key of an older one. Until the manifest records the last sequence number,
-  // every table is read to find it.
+  const uint64_t manifest_number =
+      std::max(contents.next_number, versions.next_file_number());
+  if (s.ok() && FileNumbersExhausted(manifest_number)) {
+    s = Status::Corruption(path + ": file numbers exhausted");
+  }
+  const uint64_t log_number = manifest_number + 1;
   std::vector<std::shared_ptr<const Table>> tables;
-  SequenceNumber last_sequence = 0;
-  for (const uint64_t number : contents.tables) {
-    std::unique_ptr<Table> table;
-    if (s.ok()) {
-      s = OpenTable(TableFileName(path, number), &table);
-    }
-    if (s.ok()) {
-      s = ScanTableSequences(*table, &last_sequence);
-    }
-    if (s.ok()) {
-      tables.push_back(std::move(table));
-    }
+  if (s.ok()) {
+    s = OpenLiveTables(path, contents, versions, &tables);
   }
+  // Replayed logs are kept: until the memtable is flushed to a table they hold
+  // its only durable copy.
+  SequenceNumber last_sequence = versions.last_sequence();
   auto mem = std::make_shared<MemTable>();
   if (s.ok()) {
     s = ReplayLogs(path, contents.logs, mem.get(), &last_sequence);
   }
-  const uint64_t log_number = contents.next_number;
+  // Nothing is created or deleted until everything above has succeeded. Stray
+  // files go first, since they may have filled the disk. The manifest comes
+  // before the log, so that a database with a log always has CURRENT too; see
+  // RecoverVersions.
+  if (s.ok()) {
+    s = RemoveStrayFiles(path, contents, versions);
+  }
+  if (s.ok()) {
+    s = versions.StartManifest(manifest_number);
+  }
+  // Only now is no older manifest needed.
+  for (const uint64_t number : contents.manifests) {
+    if (s.ok()) {
+      s = RemoveFile(ManifestFileName(path, number));
+    }
+  }
   std::unique_ptr<WritableFile> log_file;
   if (s.ok()) {
     s = NewWritableFile(WalFileName(path, log_number), &log_file);
@@ -246,9 +319,8 @@ Status DB::Open(const Options& options, const std::string& path,
   }
 
   contents.logs.push_back(log_number);
-  // If the log took the largest number, log_number + 1 wraps to 0, which
-  // FlushMemTable treats as exhausted.
-  db->reset(new DB(options, path, std::move(lock), std::move(contents.logs),
+  db->reset(new DB(options, path, std::move(lock), std::move(versions),
+                   std::move(contents.logs),
                    std::make_unique<wal::Writer>(std::move(log_file)),
                    std::move(mem), std::move(tables), last_sequence,
                    log_number + 1));
@@ -339,9 +411,7 @@ Status DB::Write(ValueType type, std::string_view key, std::string_view value) {
 }
 
 Status DB::FlushMemTable() {
-  // Two numbers are needed. Wrapping to 0 could name an existing file.
-  if (next_file_number_ == 0 ||
-      next_file_number_ == std::numeric_limits<uint64_t>::max()) {
+  if (FileNumbersExhausted(next_file_number_)) {
     return Status::Corruption(dbname_ + ": file numbers exhausted");
   }
   const uint64_t log_number = next_file_number_++;
@@ -366,10 +436,20 @@ Status DB::FlushMemTable() {
 
   // Open the table before dropping the memtable, so that its writes stay
   // readable if that fails.
+  FileMetadata file;
   std::unique_ptr<Table> table;
-  s = WriteLevel0Table(*mem_, dbname_, table_number);
+  s = WriteLevel0Table(*mem_, dbname_, table_number, &file);
   if (s.ok()) {
-    s = OpenTable(TableFileName(dbname_, table_number), &table);
+    s = OpenTable(dbname_, file, &table);
+  }
+  // Until this edit is synced the table does not count: a reopen would delete
+  // it and replay the logs.
+  if (s.ok()) {
+    VersionEdit edit;
+    edit.last_sequence = last_sequence_;
+    edit.next_file_number = next_file_number_;
+    edit.added_files.push_back({.level = 0, .file = std::move(file)});
+    s = versions_.LogAndApply(edit);
   }
   if (!s.ok()) {
     return s;
@@ -377,9 +457,9 @@ Status DB::FlushMemTable() {
   tables_.push_back(std::move(table));
   mem_ = std::make_shared<MemTable>();
 
-  // The table is durable, so the older logs are no longer needed. If a crash
-  // undoes a deletion, the next open skips the log's entries, since a table
-  // has them.
+  // The table and its edit are durable, so the older logs are no longer needed.
+  // If a crash undoes a deletion, the next open skips the log's entries, since
+  // a table has them.
   while (logs_.size() > 1) {
     s = RemoveFile(WalFileName(dbname_, logs_.front()));
     if (!s.ok()) {
