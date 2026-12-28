@@ -13,8 +13,9 @@ Status VersionSet::Recover() {
   uint64_t manifest_number = 0;
   Status s = ReadCurrentFile(dbname_, &manifest_number);
   std::vector<VersionEdit> edits;
+  bool tail_dropped = false;
   if (s.ok()) {
-    s = ReadManifest(dbname_, manifest_number, &edits);
+    s = ReadManifest(dbname_, manifest_number, &edits, &tail_dropped);
   }
   State state;
   for (const VersionEdit& edit : edits) {
@@ -24,6 +25,7 @@ Status VersionSet::Recover() {
   }
   if (s.ok()) {
     state_ = std::move(state);
+    manifest_tail_dropped_ = tail_dropped;
   }
   return s;
 }

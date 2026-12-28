@@ -16,6 +16,7 @@ Decisions are recorded here as they are made, with the alternatives that were re
 | Iterator lifetime | Snapshot that shares ownership of the memtable and tables | Any write invalidates iterators | See [Range scans](#range-scans) |
 | Memtable flush | In the write that fills the memtable | A background thread with an immutable memtable | See [Flush](#flush) |
 | Version edit format | Tagged binary fields | Fixed layout, JSON or text | See [Version edits](#version-edits) |
+| Unlisted tables after a damaged manifest end | Kept as `.orphan` files | Delete them as unfinished flushes | See [Manifest](#manifest) |
 | Manifest | Log of edits in the WAL's framing, named by `CURRENT` | Rewrite the whole file list on every change | See [Manifest](#manifest) |
 
 ## Byte views
@@ -225,7 +226,7 @@ db/
 1. Read `CURRENT` and replay the manifest it names, giving the live tables at each level and the last sequence number in any of them.
 2. Open every live table. A missing table is `Corruption`.
 3. Replay the logs, skipping entries at or below that sequence number.
-4. Delete every `.tmp` file and every `.sst` that is not live.
+4. Delete every `.tmp` file and every `.sst` that is not live. If the end of the manifest was dropped, rename those tables to `.orphan` instead (see [Manifest](#manifest)).
 5. Start a new manifest whose snapshot holds the same tables, and make it current. Then delete the older manifests.
 6. Create the new log.
 
@@ -249,7 +250,7 @@ Before a write is logged, `DB::Write` checks the memtable. If it holds at least 
 4. Replace the memtable with an empty one.
 5. Delete every older WAL, including any replayed by `DB::Open`: the table now holds all of their writes.
 
-The order is what makes a crash safe at any point. A WAL is deleted only after the table holding its writes and the edit that makes it live are durable, so the writes are never without a copy that a reopen will use. A crash before the rename leaves a `.tmp` file, which `DB::Open` deletes because its writes are still in the logs; a `.sst` file is therefore always complete. A crash after the rename but before the edit is durable leaves a table that is not live, which is deleted for the same reason. A crash after the edit but before every deletion is durable leaves a WAL whose writes are also in a table. The next open skips those writes when it replays the log, and the next flush deletes it.
+The order is what makes a crash safe at any point. A WAL is deleted only after the table holding its writes and the edit that makes it live are durable, so the writes are never without a copy that a reopen will use. A crash before the rename leaves a `.tmp` file, which `DB::Open` deletes because its writes are still in the logs; a `.sst` file is therefore always complete. A crash after the rename but before the edit is durable leaves a table that is not live, which is deleted for the same reason, or kept as an orphan if the edit was torn (see [Manifest](#manifest)). A crash after the edit but before every deletion is durable leaves a WAL whose writes are also in a table. The next open skips those writes when it replays the log, and the next flush deletes it.
 
 **Why the temporary name.** Writing under another name and renaming once synced means that a partial table is only ever a `.tmp` file. It dates from before the manifest, when nothing else told a table cut short by a crash from one damaged later. The manifest makes it unnecessary, since a table it does not list is deleted whether or not it is complete, but keeping it costs only one directory sync per flush.
 
@@ -346,7 +347,11 @@ A rename is atomic, so `CURRENT` always names either the old manifest or the new
 
 **Version set.** `VersionSet` (`sediment/version_set.h`) is the manifest's contents in memory: the live tables at each level and both counters. `Recover` builds it by applying every edit in order, `StartManifest` writes it out as a snapshot, and `LogAndApply` appends an edit and then applies it. An edit that contradicts the tables before it is `Corruption`: deleting a table that is not at that level, adding one that is already live, lowering a counter, or adding a table numbered at or past the next file number. `LogAndApply` checks this on a copy before it logs anything, because a contradictory edit in the manifest would make every later open fail.
 
-**What it cannot detect.** Some later damage looks exactly like a torn tail (see [Write-ahead log](#write-ahead-log)), and would silently drop acknowledged edits: any damage to the last record, which fails its checksum with nothing after it, and a flipped length field that makes an earlier frame run past the end of the file. The next open would then delete the tables those edits added, as if their flushes had never finished, although their logs are gone. `CURRENT` has no checksum, so damage that turns one manifest number into another is noticed only if no manifest has that number.
+**What it cannot detect.** Some later damage looks exactly like a torn tail (see [Write-ahead log](#write-ahead-log)), and would silently drop acknowledged edits: any damage to the last record, which fails its checksum with nothing after it, and a flipped length field that makes an earlier frame run past the end of the file. Those writes then disappear from the database, although the open succeeds. `CURRENT` has no checksum, so damage that turns one manifest number into another is noticed only if no manifest has that number.
+
+**Orphans.** A dropped edit may therefore have been complete, with its logs already deleted, and the table it added is then the only copy of its writes. So if `ReadManifest` drops the end of the manifest, `DB::Open` keeps each table that is not live by renaming it, from `000008.sst` to `000008.orphan`. Leaving it under its own name would not be enough: the same open starts a new, undamaged manifest that does not list it, so the next open would delete it. Orphans are never read or deleted, and their numbers are not reused. An orphan is an ordinary table file, so its writes can be recovered by hand.
+
+The cost is that a crash partway through an append also leaves an orphan, which holds nothing the logs do not. `DB::Open` cannot tell the two cases apart from the manifest alone, so removing it is left to the user. An orphan also keeps its disk space, so if a full disk is what tore the edit, some space may have to be freed by hand before the database opens. Damage that ends the manifest exactly between two edits leaves nothing to notice, and the tables of the missing edits are deleted.
 
 ## Resources
 

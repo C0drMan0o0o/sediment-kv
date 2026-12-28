@@ -47,10 +47,11 @@ class ManifestWriter {
 Status ReadCurrentFile(const std::string& dbname, uint64_t* number);
 
 // Replace `*edits` with every edit in the manifest numbered `number`, oldest
-// first. A final edit that looks torn (see wal::Reader) is dropped. Returns
-// Corruption if there is any other damage or no intact first edit, and IOError
-// if the file is missing or cannot be read. `*edits` is set only on OK.
+// first. A final edit that looks torn (see wal::Reader) is dropped, and
+// `*tail_dropped` tells whether one was. Returns Corruption if there is any
+// other damage or no intact first edit, and IOError if the file is missing or
+// cannot be read. `*edits` and `*tail_dropped` are set only on OK.
 Status ReadManifest(const std::string& dbname, uint64_t number,
-                    std::vector<VersionEdit>* edits);
+                    std::vector<VersionEdit>* edits, bool* tail_dropped);
 
 }  // namespace sediment

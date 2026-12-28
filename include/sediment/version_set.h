@@ -53,6 +53,10 @@ class VersionSet {
   bool IsLive(uint64_t number) const { return IsLive(state_, number); }
   // Highest sequence number in any table, 0 if there are none.
   SequenceNumber last_sequence() const { return state_.last_sequence; }
+  // Whether Recover() dropped the end of the manifest as a torn edit. It may
+  // instead have been a complete edit that was damaged later, so tables that
+  // are not live may hold the only copy of their writes.
+  bool manifest_tail_dropped() const { return manifest_tail_dropped_; }
   // Saved by the last edit, so files created since may have higher numbers.
   uint64_t next_file_number() const { return state_.next_file_number; }
 
@@ -69,6 +73,7 @@ class VersionSet {
 
   std::string dbname_;
   State state_;
+  bool manifest_tail_dropped_ = false;
   std::unique_ptr<ManifestWriter> manifest_;
 };
 

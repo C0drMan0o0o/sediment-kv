@@ -88,6 +88,8 @@ Status ScanDir(const std::string& dir, DirContents* contents) {
       case FileType::kManifest:
         contents->manifests.push_back(file_number);
         break;
+      case FileType::kOrphan:
+        break;  // Never touched, but its number must not be reused.
     }
   }
   if (max_number == std::numeric_limits<uint64_t>::max()) {
@@ -175,6 +177,12 @@ Status OpenLiveTables(const std::string& dir, const DirContents& contents,
 // Delete the files in `contents` that no manifest refers to: temporary files
 // and tables that are not live. Either was left by a flush or a change of
 // CURRENT that did not finish.
+//
+// If the end of the manifest was dropped, the tables are renamed to orphans
+// instead: the lost edit may have been complete, with the logs already gone.
+// Leaving them under their own names would not do, since the next open reads a
+// new, undamaged manifest and would delete them. The renames are durable before
+// that manifest is current, because StartManifest syncs the directory first.
 Status RemoveStrayFiles(const std::string& dir, const DirContents& contents,
                         const VersionSet& versions) {
   for (const uint64_t number : contents.temps) {
@@ -187,7 +195,10 @@ Status RemoveStrayFiles(const std::string& dir, const DirContents& contents,
     if (versions.IsLive(number)) {
       continue;
     }
-    Status s = RemoveFile(TableFileName(dir, number));
+    const std::string table = TableFileName(dir, number);
+    Status s = versions.manifest_tail_dropped()
+                   ? RenameFile(table, OrphanFileName(dir, number))
+                   : RemoveFile(table);
     if (!s.ok()) {
       return s;
     }

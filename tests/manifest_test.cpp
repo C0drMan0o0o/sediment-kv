@@ -80,16 +80,20 @@ class ManifestTest : public testing::Test {
     return {std::istreambuf_iterator<char>(in), {}};
   }
 
-  // Expect CURRENT to name manifest `number`, and that to hold `edits`.
-  void ExpectCurrent(uint64_t number, const std::vector<VersionEdit>& edits) {
+  // Expect CURRENT to name manifest `number`, and that to hold `edits`, with a
+  // torn edit after them if `torn`.
+  void ExpectCurrent(uint64_t number, const std::vector<VersionEdit>& edits,
+                     bool torn = false) {
     uint64_t current = 0;
     Status s = ReadCurrentFile(Db(), &current);
     ASSERT_TRUE(s.ok()) << s.ToString();
     EXPECT_EQ(current, number);
     std::vector<VersionEdit> read;
-    s = ReadManifest(Db(), current, &read);
+    bool tail_dropped = !torn;
+    s = ReadManifest(Db(), current, &read, &tail_dropped);
     ASSERT_TRUE(s.ok()) << s.ToString();
     EXPECT_EQ(read, edits);
+    EXPECT_EQ(tail_dropped, torn);
   }
 
   std::filesystem::path dir_;
@@ -138,7 +142,8 @@ TEST_F(ManifestTest, NewManifestReplacesCurrentAndKeepsTheOldFile) {
   WriteManifest(3, {FlushEdit(2, 5), FlushEdit(4, 9)});
   ExpectCurrent(3, {FlushEdit(2, 5), FlushEdit(4, 9)});
   std::vector<VersionEdit> old;
-  ASSERT_TRUE(ReadManifest(Db(), 1, &old).ok());
+  bool tail_dropped = false;
+  ASSERT_TRUE(ReadManifest(Db(), 1, &old, &tail_dropped).ok());
   EXPECT_EQ(old, std::vector<VersionEdit>{FlushEdit(2, 5)});
 }
 
@@ -166,7 +171,8 @@ TEST_F(ManifestTest, MissingFilesAreIOErrors) {
   EXPECT_TRUE(ReadCurrentFile(Db(), &number).IsIOError());
   EXPECT_EQ(number, 7U);
   std::vector<VersionEdit> edits = {FlushEdit(2, 5)};
-  EXPECT_TRUE(ReadManifest(Db(), 1, &edits).IsIOError());
+  bool tail_dropped = false;
+  EXPECT_TRUE(ReadManifest(Db(), 1, &edits, &tail_dropped).IsIOError());
   EXPECT_EQ(edits, std::vector<VersionEdit>{FlushEdit(2, 5)});
 }
 
@@ -217,7 +223,8 @@ TEST_F(ManifestTest, TornFinalEditIsDropped) {
   for (size_t size = kept_size; size < bytes.size(); ++size) {
     SCOPED_TRACE(size);
     WriteRaw(path, std::string_view(bytes).substr(0, size));
-    ExpectCurrent(1, kept);
+    // Cut exactly between two edits, the manifest looks complete.
+    ExpectCurrent(1, kept, /*torn=*/size > kept_size);
   }
 }
 
@@ -231,7 +238,8 @@ TEST_F(ManifestTest, ManifestWithoutAnIntactFirstEditIsCorruption) {
     SCOPED_TRACE(size);
     WriteRaw(path, std::string_view(bytes).substr(0, size));
     std::vector<VersionEdit> edits;
-    EXPECT_TRUE(ReadManifest(Db(), 1, &edits).IsCorruption());
+    bool tail_dropped = false;
+    EXPECT_TRUE(ReadManifest(Db(), 1, &edits, &tail_dropped).IsCorruption());
   }
 }
 
@@ -242,7 +250,8 @@ TEST_F(ManifestTest, DamageBeforeTheLastEditIsCorruption) {
   bytes[wal::kHeaderSize] = '\x7f';  // first payload byte of the first edit
   WriteRaw(path, bytes);
   std::vector<VersionEdit> edits = {FlushEdit(8, 8)};
-  EXPECT_TRUE(ReadManifest(Db(), 1, &edits).IsCorruption());
+  bool tail_dropped = false;
+  EXPECT_TRUE(ReadManifest(Db(), 1, &edits, &tail_dropped).IsCorruption());
   EXPECT_EQ(edits, std::vector<VersionEdit>{FlushEdit(8, 8)});
 }
 
@@ -256,7 +265,8 @@ TEST_F(ManifestTest, IntactRecordThatIsNotAnEditIsCorruption) {
   ASSERT_TRUE(log.AddRecord("\x7f").ok());
   ASSERT_TRUE(log.Close().ok());
   std::vector<VersionEdit> edits;
-  EXPECT_TRUE(ReadManifest(Db(), 1, &edits).IsCorruption());
+  bool tail_dropped = false;
+  EXPECT_TRUE(ReadManifest(Db(), 1, &edits, &tail_dropped).IsCorruption());
   EXPECT_TRUE(edits.empty());
 }
 

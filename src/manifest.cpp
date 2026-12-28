@@ -106,7 +106,7 @@ Status ReadCurrentFile(const std::string& dbname, uint64_t* number) {
 }
 
 Status ReadManifest(const std::string& dbname, uint64_t number,
-                    std::vector<VersionEdit>* edits) {
+                    std::vector<VersionEdit>* edits, bool* tail_dropped) {
   const std::string path = ManifestFileName(dbname, number);
   std::unique_ptr<SequentialFile> file;
   Status s = NewSequentialFile(path, &file);
@@ -133,6 +133,7 @@ Status ReadManifest(const std::string& dbname, uint64_t number,
     return Status::Corruption(path + ": has no intact first edit");
   }
   *edits = std::move(read);
+  *tail_dropped = reader.dropped_bytes() > 0;
   return Status::OK();
 }
 

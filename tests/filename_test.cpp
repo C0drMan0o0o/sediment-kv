@@ -13,6 +13,7 @@ TEST(FileNameTest, NamesAreZeroPaddedToSixDigits) {
   EXPECT_EQ(TableFileName("db", 1234567), "db/1234567.sst");
   EXPECT_EQ(TempFileName("db", 7), "db/000007.tmp");
   EXPECT_EQ(ManifestFileName("db", 8), "db/000008.manifest");
+  EXPECT_EQ(OrphanFileName("db", 9), "db/000009.orphan");
   EXPECT_EQ(LockFileName("/tmp/db"), "/tmp/db/LOCK");
   EXPECT_EQ(CurrentFileName("/tmp/db"), "/tmp/db/CURRENT");
 }
@@ -35,6 +36,10 @@ TEST(FileNameTest, ParseRoundTripsGeneratedNames) {
         ParseFileName(ManifestFileName(".", n).substr(2), &number, &type));
     EXPECT_EQ(number, n);
     EXPECT_EQ(type, FileType::kManifest);
+    ASSERT_TRUE(
+        ParseFileName(OrphanFileName(".", n).substr(2), &number, &type));
+    EXPECT_EQ(number, n);
+    EXPECT_EQ(type, FileType::kOrphan);
   }
 }
 

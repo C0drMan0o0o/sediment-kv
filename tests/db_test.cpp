@@ -862,7 +862,8 @@ TEST_F(DBTest, LevelZeroIsNewerThanDeeperLevels) {
 }
 
 // A crash after a flush put its table in place but before the manifest
-// recorded it. The log still holds the writes, so the table is dropped.
+// recorded it in full. The log still holds the writes, so the table is not
+// needed, but Open cannot tell that and keeps it as an orphan.
 TEST_F(DBTest, UnrecordedFlushIsUndoneAndItsLogReplayed) {
   std::unique_ptr<DB> db;
   ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
@@ -883,8 +884,51 @@ TEST_F(DBTest, UnrecordedFlushIsUndoneAndItsLogReplayed) {
 
   ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
   EXPECT_TRUE(FileNumbers(FileType::kTable).empty());
+  EXPECT_EQ(FileNumbers(FileType::kOrphan), std::vector<uint64_t>{4});
   EXPECT_EQ(GetOrNotFound(db.get(), "a"), "1");
   EXPECT_EQ(GetOrNotFound(db.get(), "b"), "2");
+}
+
+// Damage to the last edit after it was synced looks like a torn append, but the
+// flush had finished and deleted its log. The table is the only copy of its
+// writes, so no later open may delete it either.
+TEST_F(DBTest, TableOfADamagedLastEditIsKeptAsAnOrphan) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("a", "1").ok());
+  ASSERT_TRUE(db->Put("b", "2").ok());
+  ASSERT_TRUE(db->Put("c", "3").ok());
+  db.reset();
+  ASSERT_EQ(FileNumbers(FileType::kTable), (std::vector<uint64_t>{4, 6}));
+  const std::string manifest = ManifestFileName(path_, 1);
+  {
+    std::fstream f(manifest, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(static_cast<std::streamoff>(std::filesystem::file_size(manifest)) -
+            1);
+    f.put('\x7f');
+  }
+
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+    EXPECT_EQ(GetOrNotFound(db.get(), "a"), "1");
+    EXPECT_EQ(GetOrNotFound(db.get(), "b"), "NOT_FOUND");
+    EXPECT_EQ(GetOrNotFound(db.get(), "c"), "3");
+    ASSERT_TRUE(db->Put("d", std::to_string(i)).ok());
+    db.reset();
+    EXPECT_EQ(FileNumbers(FileType::kOrphan), std::vector<uint64_t>{6});
+    EXPECT_EQ(ReadTable(OrphanFileName(path_, 6)),
+              (std::vector<TableEntry>{{"b", 2, ValueType::kValue, "2"}}));
+  }
+}
+
+TEST_F(DBTest, OrphanNumberIsNotReused) {
+  std::filesystem::create_directory(path_);
+  std::ofstream(OrphanFileName(path_, 7)) << "kept table";
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
+  EXPECT_EQ(Children(),
+            (std::vector<std::string>{"000007.orphan", "000008.manifest",
+                                      "000009.wal", "CURRENT", "LOCK"}));
 }
 
 TEST_F(DBTest, MissingLiveTableFailsOpen) {
