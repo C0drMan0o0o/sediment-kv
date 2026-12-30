@@ -181,14 +181,45 @@ TEST_F(DBTest, OpenFromAnotherProcessFailsWhileDirectoryIsHeld) {
   EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
-TEST_F(DBTest, ReopenKeepsTheOldWalAndReplacesTheManifest) {
+TEST_F(DBTest, ReopenReplacesTheManifestAndAnEmptyWal) {
   std::unique_ptr<DB> db;
   ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
   db.reset();
   ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
   EXPECT_EQ(Children(),
-            (std::vector<std::string>{"000002.wal", "000003.manifest",
-                                      "000004.wal", "CURRENT", "LOCK"}));
+            (std::vector<std::string>{"000003.manifest", "000004.wal",
+                                      "CURRENT", "LOCK"}));
+}
+
+TEST_F(DBTest, ReopenKeepsAWalWhoseWritesAreNotInATable) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
+  ASSERT_TRUE(db->Put("a", "1").ok());
+  db.reset();
+  // The second reopen finds log 4 empty, but log 2 is still needed.
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
+    EXPECT_EQ(GetOrNotFound(db.get(), "a"), "1");
+    db.reset();
+  }
+  EXPECT_EQ(Children(),
+            (std::vector<std::string>{"000002.wal", "000005.manifest",
+                                      "000006.wal", "CURRENT", "LOCK"}));
+}
+
+// Nothing in the log can be replayed, but its damaged record is not in a table
+// either, so the log is not known to be obsolete.
+TEST_F(DBTest, ReopenKeepsAWalWithOnlyADamagedRecord) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
+  ASSERT_TRUE(db->Put("a", "1").ok());
+  db.reset();
+  const std::string log = WalFileName(path_, 2);
+  std::filesystem::resize_file(log, std::filesystem::file_size(log) - 1);
+
+  ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
+  EXPECT_EQ(GetOrNotFound(db.get(), "a"), "NOT_FOUND");
+  EXPECT_EQ(FileNumbers(FileType::kWal), (std::vector<uint64_t>{2, 4}));
 }
 
 TEST_F(DBTest, OpenRemovesFilesNotInTheManifest) {
@@ -239,6 +270,8 @@ TEST_F(DBTest, StrayFilesAreRemovedEvenIfNothingCanBeWritten) {
   ASSERT_EQ(WEXITSTATUS(status), 0);
   EXPECT_TRUE(FileNumbers(FileType::kTable).empty());
   EXPECT_TRUE(FileNumbers(FileType::kTemp).empty());
+  // Logs are only deleted once a new manifest is durable, even empty ones.
+  EXPECT_EQ(FileNumbers(FileType::kWal), std::vector<uint64_t>{2});
   // The old manifest is still there and current.
   EXPECT_TRUE(DB::Open(Options(), path_, &db).ok());
 }
@@ -702,7 +735,8 @@ TEST_F(DBTest, FirstFlushDeletesEveryReplayedWal) {
   ASSERT_TRUE(DB::Open(Options(), path_, &db).ok());
   db.reset();
 
-  // Logs 2 and 4 are replayed into the memtable, and log 6 is started.
+  // Log 2 is replayed into the memtable, empty log 4 is deleted and log 6 is
+  // started.
   ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
   ASSERT_TRUE(db->Put("y", "2").ok());
   EXPECT_EQ(Children(),
@@ -730,7 +764,7 @@ TEST_F(DBTest, ReopenContinuesPastSequenceNumbersOnlyInTables) {
             (std::vector<TableEntry>{{"c", 2, ValueType::kValue, "3"}}));
 }
 
-TEST_F(DBTest, WalWhoseWritesAreAlsoInATableIsNotReplayed) {
+TEST_F(DBTest, WalWhoseWritesAreAlsoInATableIsDeletedOnOpen) {
   std::unique_ptr<DB> db;
   ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
   ASSERT_TRUE(db->Put("a", "1").ok());
@@ -749,6 +783,10 @@ TEST_F(DBTest, WalWhoseWritesAreAlsoInATableIsNotReplayed) {
   ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
   EXPECT_EQ(GetOrNotFound(db.get(), "a"), "1");
   EXPECT_EQ(GetOrNotFound(db.get(), "b"), "2");
+  // Log 2 is gone again. Log 5 has the only copy of "b".
+  EXPECT_EQ(Children(), (std::vector<std::string>{
+                            "000005.wal", "000006.sst", "000007.manifest",
+                            "000008.wal", "CURRENT", "LOCK"}));
   // The next flush (log 9, table 10) does not write "a" again, and deletes
   // every older log.
   ASSERT_TRUE(db->Put("c", "3").ok());
@@ -943,6 +981,23 @@ TEST_F(DBTest, MissingLiveTableFailsOpen) {
   const Status s = DB::Open(Options(), path_, &db);
   EXPECT_TRUE(s.IsCorruption()) << s.ToString();
   EXPECT_NE(s.message().find("000004.sst"), std::string::npos) << s.ToString();
+  EXPECT_EQ(db, nullptr);
+  EXPECT_EQ(Children(), before);
+}
+
+TEST_F(DBTest, MissingManifestFailsOpenAndDeletesNothing) {
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(WithMemTableBytes(1), path_, &db).ok());
+  ASSERT_TRUE(db->Put("a", "1").ok());
+  ASSERT_TRUE(db->Put("b", "2").ok());
+  db.reset();
+  std::filesystem::remove(ManifestFileName(path_, 1));
+  const std::vector<std::string> before = Children();
+
+  const Status s = DB::Open(Options(), path_, &db);
+  EXPECT_TRUE(s.IsIOError()) << s.ToString();
+  EXPECT_NE(s.message().find("000001.manifest"), std::string::npos)
+      << s.ToString();
   EXPECT_EQ(db, nullptr);
   EXPECT_EQ(Children(), before);
 }

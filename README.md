@@ -27,7 +27,7 @@ A persistent, crash-safe key-value store written in C++20, built on a log-struct
 | Manifest | `manifest.h` | Synced log of version edits, and the `CURRENT` file that names the one in use |
 | Version set | `version_set.h` | The live tables at each level, rebuilt by replaying the manifest and updated by logging each edit first |
 | File names | `filename.h` | Numbered `.wal`, `.sst`, `.manifest` and `.orphan` names in a database directory |
-| Database | `db.h`, `options.h` | `DB::Open` creates, locks and syncs the database directory, recovers its tables from the manifest, replays its write-ahead logs and deletes stray files; `Put`, `Delete`, `Get` and `NewIterator`, with an optional sync on every write |
+| Database | `db.h`, `options.h` | `DB::Open` creates, locks and syncs the database directory, recovers its tables from the manifest, replays its write-ahead logs and deletes stray files and obsolete logs; `Put`, `Delete`, `Get` and `NewIterator`, with an optional sync on every write |
 
 ## Requirements
 

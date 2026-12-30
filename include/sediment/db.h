@@ -25,12 +25,13 @@ class DB {
   // Open the database in directory `path`, creating the directory (but not its
   // parents) if it is missing. Loads the set of live tables from the manifest,
   // replays every existing write-ahead log, oldest first, then starts a new
-  // manifest and log and deletes any table that is not live, or keeps it as a
-  // .orphan file if the end of the manifest was damaged. Fails with IOError
-  // if another DB holds the directory, and with Corruption if the manifest or a
-  // log is damaged anywhere but its tail, a live table is missing or has a
-  // damaged footer or index, or there are logs or tables but no CURRENT file.
-  // Damage elsewhere in a table is reported by reads. On failure `*db` is null.
+  // manifest and log. Deletes logs whose writes are all in tables, and any
+  // table that is not live, or keeps the table as a .orphan file if the end of
+  // the manifest was damaged. Fails with IOError if another DB holds the
+  // directory, and with Corruption if the manifest or a log is damaged anywhere
+  // but its tail, a live table is missing or has a damaged footer or index, or
+  // there are logs or tables but no CURRENT file. Damage elsewhere in a table
+  // is reported by reads. On failure `*db` is null.
   static Status Open(const Options& options, const std::string& path,
                      std::unique_ptr<DB>* db);
 
