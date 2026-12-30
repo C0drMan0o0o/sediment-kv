@@ -110,8 +110,13 @@ Status ScanDir(const std::string& dir, DirContents* contents) {
 // every write up to its highest, so they are in a table already, and if the
 // log has lost its tail they may be older than the versions there. The
 // memtable is searched first, so replaying them would hide those versions.
+//
+// The logs that turn out to be obsolete, because they are empty or every entry
+// was skipped, are added to `*obsolete_logs`. One with a damaged tail is not:
+// what the tail held may not be in any table.
 Status ReplayLogs(const std::string& dir, const std::vector<uint64_t>& logs,
-                  MemTable* mem, SequenceNumber* last_sequence) {
+                  MemTable* mem, SequenceNumber* last_sequence,
+                  std::vector<uint64_t>* obsolete_logs) {
   const SequenceNumber flushed_sequence = *last_sequence;
   for (const uint64_t number : logs) {
     RecoveryStats stats;
@@ -121,6 +126,9 @@ Status ReplayLogs(const std::string& dir, const std::vector<uint64_t>& logs,
       return s;
     }
     *last_sequence = std::max(*last_sequence, stats.last_sequence);
+    if (stats.records == 0 && stats.dropped_bytes == 0) {
+      obsolete_logs->push_back(number);
+    }
   }
   return Status::OK();
 }
@@ -293,12 +301,14 @@ Status DB::Open(const Options& options, const std::string& path,
   if (s.ok()) {
     s = OpenLiveTables(path, contents, versions, &tables);
   }
-  // Replayed logs are kept: until the memtable is flushed to a table they hold
-  // its only durable copy.
+  // Logs with entries in the memtable are kept: until it is flushed to a table
+  // they hold its only durable copy.
   SequenceNumber last_sequence = versions.last_sequence();
   auto mem = std::make_shared<MemTable>();
+  std::vector<uint64_t> obsolete_logs;
   if (s.ok()) {
-    s = ReplayLogs(path, contents.logs, mem.get(), &last_sequence);
+    s = ReplayLogs(path, contents.logs, mem.get(), &last_sequence,
+                   &obsolete_logs);
   }
   // Nothing is created or deleted until everything above has succeeded. Stray
   // files go first, since they may have filled the disk. The manifest comes
@@ -314,6 +324,15 @@ Status DB::Open(const Options& options, const std::string& path,
   for (const uint64_t number : contents.manifests) {
     if (s.ok()) {
       s = RemoveFile(ManifestFileName(path, number));
+    }
+  }
+  // Nor are these logs, but not before: after a process crash, the edit that
+  // made one obsolete may have been read back from the old manifest without
+  // ever having been synced. The new manifest is.
+  for (const uint64_t number : obsolete_logs) {
+    if (s.ok()) {
+      s = RemoveFile(WalFileName(path, number));
+      std::erase(contents.logs, number);
     }
   }
   std::unique_ptr<WritableFile> log_file;
